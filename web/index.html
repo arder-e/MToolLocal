@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MToolLocal · 本地游戏翻译</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>MToolLocal</h1>
+      <p class="sub">本地 API 驱动的游戏翻译原型 · 支持 Ren'Py / Unity</p>
+    </div>
+    <div class="status"><span id="dot" class="dot"></span><span id="statusText">连接中…</span></div>
+  </header>
+
+  <section class="card">
+    <h2>1 · 翻译接口（LM Studio / 谷歌 / 微软免费接口）</h2>
+    <div class="grid">
+      <label class="grow">翻译接口
+        <select id="provider">
+          <option value="lmstudio">LM Studio / OpenAI 兼容（本地大模型）</option>
+          <option value="google">谷歌翻译（免费接口，无需 API Key）</option>
+          <option value="microsoft">微软翻译（免费接口，无需 API Key）</option>
+        </select>
+      </label>
+      <label>网络代理（可选，留空跟随系统）<input id="httpProxy" placeholder="http://127.0.0.1:7890"></label>
+      <label>LM Studio 地址<input id="lmUrl" placeholder="http://127.0.0.1:1234/v1"></label>
+      <label>模型名<input id="model" placeholder="local-model"></label>
+      <label>并发数<input id="conc" type="number" min="1" max="8"></label>
+      <label>源语言<select id="srcLang"><option value="ja">日语 ja</option><option value="en">英语 en</option><option value="ko">韩语 ko</option><option value="zh-CN">中文 zh-CN</option><option value="auto">自动 auto</option></select></label>
+      <label>目标语言<select id="tgtLang"><option value="zh-CN">简体中文 zh-CN</option><option value="en">英语 en</option><option value="ja">日语 ja</option></select></label>
+      <label>温度（LM Studio）<input id="temp" type="number" step="0.1" min="0" max="1"></label>
+    </div>
+    <p id="providerHint" class="hint"></p>
+    <div class="row">
+      <label class="check"><input id="mock" type="checkbox"> 模拟模式（不请求接口，测试整条链路）</label>
+      <button id="saveCfg" class="primary">保存配置</button>
+      <button id="testCfg">测试连接</button>
+    </div>
+    <p id="modelList" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <h2>2 · 选择游戏</h2>
+    <div class="grid">
+      <label>引擎<select id="engine"><option value="renpy">Ren'Py</option><option value="unity">Unity (Mono / IL2CPP + BepInEx)</option></select></label>
+      <label class="grow">游戏根目录<input id="gamePath" placeholder="例如 D:\Games\MyGame"></label>
+      <button id="scanGame">识别引擎</button>
+    </div>
+    <div class="field-row">
+      <label class="field-grow">中文字体（固定系统微软雅黑）<input id="fontPath" readonly value="C:\Windows\Fonts\msyh.ttc" style="color:var(--muted)"></label>
+      <label class="field-sm">对白字号（默认 28）<input id="fontSize" type="number" min="8" max="72" value="28"></label>
+      <label class="field-sm">对话选择框字号<input id="choiceFontSize" type="number" min="8" max="72" value="28"></label>
+      <label class="field-sm">字号偏移<input id="fontOffset" type="number" value="0"></label>
+      <label class="field-sm">切换快捷键<input id="langToggleKey" value="F8" placeholder="F8"></label>
+    </div>
+    <div class="check-row">
+      <label class="check"><input id="forceLang" type="checkbox" checked> 强制切换到补丁语言</label>
+      <label class="check"><input id="wrapUi" type="checkbox" checked> 自动包裹界面文本（否则菜单外的界面不生效）</label>
+      <label class="check"><input id="langToggle" type="checkbox" checked> 游戏内一键切换语言</label>
+      <label class="check" title="关闭（默认）：角色名保留 Character(_(&quot;Name&quot;)) 包裹但不写译文，中文模式下仍显示原文；开启：角色名照常翻译"><input id="translateNames" type="checkbox"> 翻译角色名（默认不翻）</label>
+    </div>
+    <p class="hint">字号说明：「对白字号」作用于对白/界面/按钮等文本（可叠加偏移）；「对话选择框字号」单独控制对话选项按钮（gui.choice_button_text_size）；<b>角色名保留游戏原始默认字号，工具不改动</b>。</p>
+    <p class="hint">开启后，进游戏按 <code id="keyPreview">F8</code> 即可在「中文补丁」和「游戏原语言」间即时切换，重启后仍保持上次选择。写死在游戏文件里，离线可用；想卸载就删掉 game/mtool_local_lang.rpy。快捷键填写 F8、Space 这类写法即可，工具自动转成 Ren'Py 键名（K_F8 / K_SPACE）；注意避开已被游戏占用的键（Ren'Py 默认 F5 快速存档、F9 快速读档、F11 全屏）。</p>
+    <p id="scanResult" class="hint"></p>
+  </section>
+
+  <section class="card">
+    <div class="tabs">
+      <button class="tab active" data-tab="renpy">Ren'Py 译文补丁</button>
+      <button class="tab" data-tab="unity">Unity 实时桥接</button>
+    </div>
+
+    <div id="tab-renpy" class="tabpane">
+      <div class="row">
+        <button id="extractBtn">扫描脚本中的文本</button>
+        <button id="translateBtn" class="primary">批量翻译选中文本</button>
+        <button id="stopBtn" class="danger" disabled>停止翻译</button>
+        <button id="applyBtn">写入 game/tl/ 补丁</button>
+        <span id="renpyCount" class="hint"></span>
+      </div>
+      <div id="progressBox" class="progress-box hidden">
+        <div class="progress-head">
+          <span id="progressLabel">准备中…</span>
+          <span id="progressPct">0%</span>
+        </div>
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+        <div id="progressMeta" class="hint"></div>
+      </div>
+      <p class="hint" style="margin:6px 0">若游戏只有编译脚本（无明文 .rpy），勾选下面选项可直接从 .rpyc 里静态挖取文本，无需把游戏过一遍：</p>
+      <label class="check"><input id="includeRpyc" type="checkbox"> 同时扫描编译脚本 .rpyc（覆盖隐藏/条件界面，无需运行游戏）</label>
+      <div class="tablebox"><table id="renpyTable"><thead><tr><th>选择</th><th>类型</th><th>位置</th><th>原文</th><th>译文</th></tr></thead><tbody></tbody></table></div>
+      <label class="hint">补丁语言目录 <input id="tlLang" value="schinese" size="12"></label>
+    </div>
+
+    <div id="tab-unity" class="tabpane hidden">
+      <p class="hint">Unity 端由 BepInEx 插件把游戏里显示的文本 POST 到 <code>/api/unity/capture</code>，再从 <code>/api/unity/result</code> 拉取译文。无需改动游戏资源文件。</p>
+      <div class="row">
+        <button id="refreshUnity">刷新捕获队列</button>
+        <span id="unityPending" class="hint"></span>
+      </div>
+      <div class="tablebox"><table id="unityTable"><thead><tr><th>状态</th><th>原文</th><th>译文</th></tr></thead><tbody></tbody></table></div>
+      <div class="row">
+        <input id="manualText" class="grow" placeholder="手动测试一句文本">
+        <button id="manualTranslate">提交翻译</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>3 · 术语表（固定译法）</h2>
+    <div class="row">
+      <input id="glossSrc" placeholder="原文，如 Sacrifice">
+      <input id="glossDst" placeholder="译文，如 献祭">
+      <button id="glossAdd">添加</button>
+    </div>
+    <div id="glossList" class="chips"></div>
+  </section>
+
+  <section class="card">
+    <h2>4 · 翻译提示词（可修改 / 保存）</h2>
+    <p class="hint">这是发给本地大模型的 system 提示词。可用占位符：<code>{{SRC_LABEL}}</code> 源语言、<code>{{TGT}}</code> 目标语言、<code>{{GLOSSARY}}</code> 术语表、<code>{{CONTEXT}}</code> 上下文。保存后立即生效，并会使旧译文缓存失效（提示词变了，译文也会重新生成）。</p>
+    <textarea id="promptBox" rows="12" spellcheck="false" style="width:100%;font:12px/1.5 Consolas,monospace"></textarea>
+    <div class="row">
+      <button id="savePrompt" class="primary">保存提示词</button>
+      <button id="resetPrompt">恢复默认提示词</button>
+      <span id="promptMsg" class="hint"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>5 · 运行日志</h2>
+    <div class="row"><span id="cacheStat" class="hint"></span><button id="clearCache">清空译文缓存</button></div>
+    <div id="logs" class="logs"></div>
+  </section>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

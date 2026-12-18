@@ -1,0 +1,11 @@
+# runtime data (contains local config / translation cache)
+/data/
+__pycache__/
+*.py[cod]
+/build/
+/dist/
+*.spec
+*.bak.*
+/unity_plugin/bin/
+/unity_plugin/obj/
+.workbuddy/
