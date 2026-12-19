@@ -34,6 +34,7 @@ from core.config import DEFAULT_PROMPT_TEMPLATE  # noqa: E402
 from core.renpy_adapter import (  # noqa: E402
     apply_patch as renpy_apply_fn,
     detect as renpy_detect,
+    existing_translations as renpy_existing_fn,
     extract as renpy_extract_fn,
     normalize_toggle_key,
 )
@@ -1269,15 +1270,18 @@ class App:
         def work():
             try:
                 items = renpy_extract_fn(path, include_rpyc=include_rpyc)
+                lang = self.var_tl_lang.get().strip() or "schinese"
+                existing = renpy_existing_fn(path, lang)
                 err = None
             except Exception as exc:
                 items = None
+                existing = {}
                 err = str(exc)
-            self._post_ui(lambda res=items, e=err: self._extract_done(res, e))
+            self._post_ui(lambda res=items, e=err, ex=existing: self._extract_done(res, e, ex))
 
         threading.Thread(target=work, name="gui-extract", daemon=True).start()
 
-    def _extract_done(self, items, err):
+    def _extract_done(self, items, err, existing=None):
         self.extract_btn.config(state="normal")
         if err is not None:
             self.progress_label.config(text="扫描失败")
@@ -1285,13 +1289,21 @@ class App:
             backend.log("扫描脚本失败: %s" % err, "error")
             messagebox.showerror("扫描失败", err, parent=self.root)
             return
-        self.items = [dict(it, translation=it.get("translation", "") or "") for it in items]
+        existing = existing or {}
+        # 已写进补丁/通知映射的译文直接回显，避免重扫后表格一片空白、再次写入时丢译文
+        self.items = [dict(it, translation=(it.get("translation", "")
+                                            or existing.get(it.get("text", ""), "") or ""))
+                      for it in items]
+        filled = sum(1 for it in self.items if it.get("translation"))
         allow = bool(self.var_translate_names.get())
         self.picked = [not (it.get("kind") == "character" and not allow) for it in self.items]
         self.render_table()
         self.progress_label.config(text="已扫描")
-        self.progress_meta.config(text="共提取 %d 条文本，等待翻译" % len(self.items))
-        backend.log("扫描完成: 共提取 %d 条文本" % len(self.items))
+        if filled:
+            self.progress_meta.config(text="共提取 %d 条文本，其中 %d 条已有译文" % (len(self.items), filled))
+        else:
+            self.progress_meta.config(text="共提取 %d 条文本，等待翻译" % len(self.items))
+        backend.log("扫描完成: 共提取 %d 条文本，%d 条已有译文" % (len(self.items), filled))
 
     def _set_translating(self, on):
         self.translate_btn.config(state="disabled" if on else "normal",
@@ -1453,15 +1465,17 @@ class App:
         else:
             names_msg = "不翻译（跳过 %s 条，保留 _() 包裹）" % r.get("names_skipped", 0)
         self.progress_label.config(text="补丁已写入")
-        self.progress_meta.config(text="已写入 %s 条译文" % r.get("count", 0))
+        self.progress_meta.config(text="补丁共 %s 条译文（本次新增 %s、更新 %s）" % (
+            r.get("count", 0), r.get("added", 0), r.get("updated", 0)))
         self._update_cache_info(force=True)
         msg = (
-            "已写入 %s 条译文（跳过 %s 条控制符校验失败；其中通知/提示 %s 条走运行时翻译）。\n"
+            "补丁共 %s 条译文（本次新增 %s、更新 %s；已保留未改动的旧译文；跳过 %s 条控制符校验失败；其中通知/提示 %s 条走运行时翻译）。\n"
             "对白字号：%s（偏移 %s）· 对话选择框字号：%s · 角色名：保留游戏原始字号未改动\n"
             "切换语言：%s\n角色名翻译：%s\n"
             "界面文本包裹：%s 处（原脚本已备份）\n文件：\n%s"
         ) % (
-            r.get("count", 0), r.get("skipped", 0) + r.get("notify_skipped", 0),
+            r.get("count", 0), r.get("added", 0), r.get("updated", 0),
+            r.get("skipped", 0) + r.get("notify_skipped", 0),
             r.get("notify_count", 0),
             cfg.get("font_size"), cfg.get("font_size_offset"), cfg.get("choice_font_size"),
             "按 %s 切换中文/原语言" % cfg.get("lang_toggle_key") if cfg.get("lang_toggle") else "未开启",

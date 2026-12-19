@@ -9,7 +9,8 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from core.config import DEFAULT_PROMPT_TEMPLATE, Config
-from core.renpy_adapter import apply_patch as renpy_apply, detect as renpy_detect, extract as renpy_extract
+from core.renpy_adapter import (apply_patch as renpy_apply, detect as renpy_detect,
+                               existing_translations as renpy_existing, extract as renpy_extract)
 from core.store import Store
 from core.translator import Translator
 
@@ -268,6 +269,15 @@ class Handler(BaseHTTPRequestHandler):
                 translate_names = body.get(
                     "translate_names", config.get().get("translate_names", True))
                 items = renpy_extract(game_path, include_rpyc=include_rpyc)
+                # 已写进补丁的译文回显到表格，重扫后不会丢失显示
+                try:
+                    lang_ex = str(body.get("lang") or config.get().get("target_lang") or "schinese")
+                    existing = renpy_existing(game_path, lang_ex)
+                    for it in items:
+                        if not it.get("translation"):
+                            it["translation"] = existing.get(it.get("text", ""), "")
+                except Exception:
+                    pass
                 if not translate_names:
                     # 角色名保留在列表里展示，但标记为不翻译（前端禁用勾选）
                     for it in items:

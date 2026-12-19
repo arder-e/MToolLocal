@@ -7,7 +7,7 @@ from . import freemt
 from .config import DEFAULT_PROMPT_TEMPLATE
 from .errors import TranslationCancelled  # noqa: F401  (兼容旧的 from core.lmstudio import TranslationCancelled)
 from .freemt import normalize_provider
-from .renpy_adapter import has_translatable_text, is_prompt_leak, tags_of
+from .renpy_adapter import TOKEN, has_translatable_text, is_prompt_leak, tags_of, validate_translation
 
 
 def build_prompt(src, tgt, glossary, context=None, template=None):
@@ -83,10 +83,18 @@ class LMStudioClient:
                 raise TranslationCancelled("已停止翻译")
             return "【模拟译文】" + text
         provider = normalize_provider(cfg.get("provider"))
-        if provider == "google":
-            return self._translate_free(text, cfg, provider, cancel)
-        if provider == "microsoft":
-            return self._translate_free(text, cfg, provider, cancel)
+        if provider in ("google", "microsoft"):
+            try:
+                return self._translate_free(text, cfg, provider, cancel)
+            except TranslationCancelled:
+                raise
+            except Exception:
+                # 整句反复无法通过控制符校验（如 [Sigh] 被改写/丢弃）时，拆成普通片段逐段翻译再按原位拼回
+                if tags_of(text) and has_translatable_text(text):
+                    return self._translate_segments(
+                        text, lambda chunk: self._translate_free(chunk, cfg, provider, cancel),
+                        cancel)
+                raise
 
         glossary = cfg.get("glossary", [])
         url = cfg["lmstudio_url"].rstrip("/") + "/chat/completions"
@@ -164,10 +172,60 @@ class LMStudioClient:
                 last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
                 continue
             return result
+        # 整句重试 3 次仍失败：把控制符/变量原样留在原位，只把中间的普通文本逐段送翻再拼回。
+        # 典型场景：[Sigh] / [i] 等占位符被小模型删掉或翻译，整句校验永远不通过，对白一直不翻。
+        if tags_of(text) and has_translatable_text(text):
+            try:
+                return self._translate_segments(
+                    text, lambda chunk: self.translate(chunk, cfg, context, cancel), cancel)
+            except TranslationCancelled:
+                raise
+            except Exception as exc:
+                self.log("分段翻译仍失败: %s" % exc, "warn")
         if isinstance(last_error, RuntimeError) and (
                 "已丢弃译文" in str(last_error) or "空译文" in str(last_error)):
             raise last_error
         raise RuntimeError("LM Studio 翻译失败: %s" % last_error)
+
+    def _translate_segments(self, text, translate_chunk, cancel=None):
+        """按控制符切分：token 原位保留，其余文本片段逐段翻译后拼回。"""
+        parts = []
+        last = 0
+        for m in TOKEN.finditer(text):
+            if m.start() > last:
+                parts.append(("text", text[last:m.start()]))
+            parts.append(("token", m.group(0)))
+            last = m.end()
+        if last < len(text):
+            parts.append(("text", text[last:]))
+        out = []
+        try:
+            for kind, piece in parts:
+                if kind == "token":
+                    out.append(piece)
+                    continue
+                if not has_translatable_text(piece):
+                    out.append(piece)
+                    continue
+                if cancel is not None and cancel.is_set():
+                    raise TranslationCancelled("已停止翻译")
+                # 保留片段首尾空白/换行，只翻中间正文
+                core = piece.strip()
+                lead = piece[:len(piece) - len(piece.lstrip())]
+                trail = piece[len(piece.rstrip()):]
+                translated = translate_chunk(core)
+                if not translated or is_prompt_leak(core, translated):
+                    raise RuntimeError("分段译文无效，已丢弃")
+                out.append(lead + translated.strip() + trail)
+        except Exception as exc:
+            if "分段译文无效" in str(exc) or "有效" in str(exc):
+                self.log("分段翻译失败: %s" % text[:40].replace("\n", " "), "warn")
+            raise
+        result = "".join(out)
+        if not validate_translation(text, result):
+            raise RuntimeError("分段拼回的译文仍破坏控制符/变量占位符，已丢弃")
+        self.log("整句校验失败，已用分段翻译完成: %s" % text[:40].replace("\n", " "), "warn")
+        return result
 
     def _translate_free(self, text, cfg, provider, cancel=None):
         """谷歌 / 微软免费接口：最多 5 次尝试（免费通道常偶发断连/限流），退避期间也响应停止。"""
