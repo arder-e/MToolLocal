@@ -151,6 +151,7 @@ build_exe.bat
 - `game/tl/<lang>/strings.rpy` — `translate <lang> strings:` 块，内容是 `old/new` 字符串对，覆盖**对白、`_()` 字符串和菜单选项**。
 - `game/mtool_local_lang.rpy` — 语言设置。开启「游戏内一键切换语言」时包含 `config.keymap` 快捷键（默认 `K_F8`，界面里写 F8 会自动规范化）、`renpy.change_language()` 双向切换、overlay screen 捕获按键、`persistent` 记忆与启动时按记忆设置 `config.language`；关闭时只写 `init 200 python: config.language = "<lang>"`。删除该文件即恢复原语言。
 - `game/tl/<lang>/fonts.rpy` — 设置 `gui.*_font` 与 `config.font_replacement_map`；「对白字号」作用于对白/界面/按钮/输入/标题等文本（叠加字号偏移）；「对话选择框字号」单独写入 `gui.choice_button_text_size`；**角色名字号不改**（不写 `gui.name_text_size`，保留游戏自身默认字号）。
+  - 字体映射会同时收集**明文 `.rpy` 里引用的字体名、编译态 `.rpyc` 字符串常量里的字体名、以及游戏目录中实际存在的字体文件**（相对路径 + 文件名 + 扩展名大小写变体），再按 `(名称, bold, italic)` 精确枚举替换 —— 因为 Ren'Py 的 `get_font` 用样式里的字面量做精确键，不会自动补路径或忽略大小写。只发布 `.rpyc` 且样式显式指定字体的游戏（例如 `gui/fonts/OLDENGL.ttf`）因此也能被替换，避免出现中文方框。
 - `game/fonts/mtool_cjk.ttc` — 从系统微软雅黑复制过来，扩展名随源文件。
 
 ## .rpyc 静态提取的兼容性

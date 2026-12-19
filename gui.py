@@ -570,6 +570,10 @@ class App:
         self.tree.tag_configure("odd", background="#131a23")
         self.tree.tag_configure("even", background=PANEL)
         self.tree.tag_configure("skip", foreground=FAINT)
+        # 表格交互：选择列单击切换勾选；译文列双击 / F2 内联编辑
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<Double-1>", self._on_tree_dblclick)
+        self.tree.bind("<F2>", self._on_tree_f2)
         self._hint(card, "点击「选择」列切换勾选；双击译文单元格（或选中行按 F2）即可直接编辑译文。"
                          "「角色名(不翻译)」行置灰、不参与翻译与写入。", pady=(4, 8))
         return tab
