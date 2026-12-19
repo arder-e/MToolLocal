@@ -23,46 +23,46 @@ except Exception:  # 允许作为独立模块导入
 # 对白行：「说话人 "文本"」。有些游戏脚本省略说话人与引号之间的空格（如 mc"It's okay..."），
 # 所以说话人后的空白可有可无；尾部允许 (multiple=2) 之类的参数、with/if/id 等修饰和注释。
 SAY_LINE = re.compile(
-    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s*)?(["\'])((?:\\.|(?!\1).){2,500})\1'
+    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s*)?(["\'])((?:\\.|(?!\1)[^\\\n]){2,500})\1'
     r'(?:\s*\([^()]*\))?'
     r'(?:\s+(?:id|if|from|with|at|behind|as|nointeract)\b.*)?'
     r'\s*(?:#.*)?$'
 )
-UNDERSCORE_STRING = re.compile(r'(?<![\w])_\(\s*(["\'])((?:\\.|(?!\1).){2,500})\1\s*\)')
+UNDERSCORE_STRING = re.compile(r'(?<![\w])_{1,2}\(\s*(["\'])((?:\\.|(?!\1)[^\\\n]){2,500})\1\s*\)')
 # 菜单选项："caption": 或带参数形式 "caption"(wt="补全提示"):（参数里 wt 的文本需另外包裹）
 MENU_LINE = re.compile(
-    r'^\s*(["\'])((?:\\.|(?!\1).){1,400})\1\s*(?:\((.*)\))?\s*:\s*(?:#.*)?$')
-MENU_WT = re.compile(r'\bwt\s*=\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
-UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:\\.|(?!\2).){1,400})\2')
+    r'^\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1\s*(?:\((.*)\))?\s*:\s*(?:#.*)?$')
+MENU_WT = re.compile(r'\bwt\s*=\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
+UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:\\.|(?!\2)[^\\\n]){1,400})\2')
 # 括号包裹的界面文本：textbutton ("Restore Default") action ...
 PAREN_UI_LINE = re.compile(
-    r'^\s*(text|textbutton|label|button)\s+\(\s*(["\'])((?:\\.|(?!\2).){1,400})\2\s*\)')
+    r'^\s*(text|textbutton|label|button)\s+\(\s*(["\'])((?:\\.|(?!\2)[^\\\n]){1,400})\2\s*\)')
 # screen 的 tooltip 属性：可以独占一行，也可以接在 textbutton 行尾（如 ... tooltip "说明文本"）
-TOOLTIP_LITERAL = re.compile(r'\btooltip\s+(["\'])((?:\\.|(?!\1).){1,400})\1')
+TOOLTIP_LITERAL = re.compile(r'\btooltip\s+(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
 # show text "字幕文字"（Text 显示对象，Ren'Py 不会自动翻译）
-SHOW_TEXT_LINE = re.compile(r'^\s*show\s+text\s+(["\'])((?:\\.|(?!\1).){1,400})\1')
+SHOW_TEXT_LINE = re.compile(r'^\s*show\s+text\s+(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
 # 菜单悬停提示：default tt = Tooltip("...") / hovered tt.Action("..." + If(..., "提示", ""))
 TIP_CALL = re.compile(r'\b(?:Tooltip|tt\.Action)\s*\(')
 # 输入框提示：$ name = renpy.input("...")；call_screen(..., prompt="...")
-INPUT_CALL = re.compile(r'\brenpy\.input\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
-PROMPT_KWARG = re.compile(r'\bprompt\s*=\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
-CONFIRM_CALL = re.compile(r'\bConfirm\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
+INPUT_CALL = re.compile(r'\brenpy\.input\(\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
+PROMPT_KWARG = re.compile(r'\bprompt\s*=\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
+CONFIRM_CALL = re.compile(r'\bConfirm\(\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
 # 任务/POI 名称等数据文本（之后由任务界面按变量名插值显示，需要赋值时就翻译好）
 TASK_DATA_CALL = re.compile(
     r'^\s*\$\s*(?:task_addnew|task_addfuturetask|task_addpoi)\(\s*'
-    r'(["\'])((?:\\.|(?!\1).){2,400})\1(?=\s*[,)])')
+    r'(["\'])((?:\\.|(?!\1)[^\\\n]){2,400})\1(?=\s*[,)])')
 VSTAT_ASSIGN = re.compile(
     r'^\s*\$\s*v_stats_(?:task|poi|future_tasks)_\d+\s*=\s*'
-    r'(["\'])((?:\\.|(?!\1).){2,400})\1\s*(?:#.*)?$')
-_STR_LITERAL = re.compile(r'(["\'])((?:\\.|(?!\1).){1,400})\1')
+    r'(["\'])((?:\\.|(?!\1)[^\\\n]){2,400})\1\s*(?:#.*)?$')
+_STR_LITERAL = re.compile(r'(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
 # 函数调用里的可见提示：renpy.notify("...") / renpy.notify(_("..."))
 NOTIFY_CALL = re.compile(
-    r"""\brenpy\.notify\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1).){1,300})\1""")
-CHARACTER_NAME = re.compile(r'\bCharacter\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
+    r"""\brenpy\.notify\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1)[^\\\n]){1,300})\1""")
+CHARACTER_NAME = re.compile(r'\bCharacter\(\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1')
 # 已被工具/脚本包裹过的角色名 Character(_("Name"), ...)：
 # 若不单独识别，会被 UNDERSCORE_STRING 当成普通 _() 字符串，导致“不翻译角色名”失效。
 CHARACTER_WRAPPED_NAME = re.compile(
-    r'\bCharacter\(\s*_\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1\s*\)')
+    r'\bCharacter\(\s*_\(\s*(["\'])((?:\\.|(?!\1)[^\\\n]){1,400})\1\s*\)')
 TOKEN = re.compile(r'\[[^\[\]]+\]|\{[^{}]+\}|\\n|%[a-zA-Z]')
 FONT_NAME = re.compile(r'(["\'])([^"\']+\.(?:ttf|otf|ttc))(?:\1)', re.IGNORECASE)
 DEFAULT_FONTS = ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"]
@@ -646,7 +646,7 @@ def extract(path, include_rpyc=False):
 # 字符串体内必须允许反斜杠转义（\" \' \\ 等），否则 "considered \"non-canon\"..." 这类
 # 含转义引号的字符串会在转义引号处被截断，_() 插进字符串中间导致脚本语法错误。
 # 每个包裹正则都按「前置部分(1) + 引号(2) + 字符串体(3)」分组，便于统一替换为 前置 + _("...")。
-_WRAP_STR_BODY = r'((?:\\.|(?!\2).){1,500})'
+_WRAP_STR_BODY = r'((?:\\.|(?!\2)[^\\\n]){1,500})'
 _WRAP_UI_STMT = re.compile(
     r'^(\s*(?:text|textbutton|label|button|tooltip)\s+)(["\'])' + _WRAP_STR_BODY + r'\2')
 # 括号包裹的界面文本：textbutton ("Restore Default") -> textbutton (_("Restore Default"))
