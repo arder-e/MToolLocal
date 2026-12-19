@@ -8,6 +8,6 @@ where python >nul 2>nul || set "PY=py -3"
   pause
   exit /b 1
 )
-echo Starting MToolLocal web console: http://127.0.0.1:8765
+echo Starting MToolLocal web console: http://127.0.0.1:8766
 %PY% app.py
 pause

@@ -404,6 +404,71 @@ def _call_args_span(text, open_idx):
     return None
 
 
+def _split_top_level_args(s):
+    """按顶层逗号拆分调用参数（忽略引号/括号内的逗号）。"""
+    out = []
+    depth = 0
+    quote = None
+    last = 0
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        else:
+            if c in "\"'":
+                quote = c
+            elif c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth = max(0, depth - 1)
+            elif c == "," and depth == 0:
+                out.append(s[last:i])
+                last = i + 1
+        i += 1
+    out.append(s[last:])
+    return out
+
+
+# 任务/POI 名称经常写成字符串拼接：
+#   $ task_addnew("Go and see " + a_name + " at her place of work", 3)
+#   $ v_stats_task_3 = "Help " + b_name + " steal supplies from the Art School"
+# 这类字面量片段同样是玩家可见文本，需要逐段包 _() 才能翻译。
+_TASK_CALL_HEAD = re.compile(
+    r'^\s*\$\s*(?:task_addnew|task_addfuturetask|task_addpoi)\s*\(')
+_VSTAT_HEAD = re.compile(r'^\s*\$\s*v_stats_(?:task|poi|future_tasks)_\d+\s*=\s*')
+
+
+def _concat_literal_matches(s, is_vstat=False, require_concat=False):
+    """找出 s 中属于 '+' 拼接链的字符串字面量（排除比较/条件里的字符串）。
+
+    require_concat=True 时只认真正参与拼接的片段，避免把字符串内部的 '+' 当成表达式。
+    """
+    allowed_before = "+(,=" if is_vstat else "+(,"
+    out = []
+    for sm in _STR_LITERAL.finditer(s):
+        before = s[:sm.start()].rstrip()
+        after = s[sm.end():].lstrip()
+        if before and before[-1] not in allowed_before:
+            continue
+        if after and after[0] not in "+,)":
+            continue
+        if before.rstrip().endswith("_("):
+            continue  # 已包裹
+        is_concat = before.endswith("+") or after.startswith("+")
+        if require_concat:
+            if not is_concat:
+                continue
+        elif not (is_concat or (not before or not after)):
+            continue
+        out.append(sm)
+    return out
+
+
 def extract(path, include_rpyc=False):
     """
     抽取 Ren'Py 中可翻译的文本：对白 / _() / 菜单 / 界面文本 / 角色名 /
@@ -456,6 +521,15 @@ def extract(path, include_rpyc=False):
             for m in UNDERSCORE_STRING.finditer(code):
                 picked.append((m.group(2), "string", False))
 
+            # _("前缀 " + 变量 + " 后缀")：_() 包住了整个表达式，运行时文本带动态值，
+            # strings 块命中不了；把其中的可见字面量片段单独提出来，写补丁时改成
+            # _("前缀 ") + 变量 + _("后缀") 才能翻译。
+            for um in re.finditer(r'(?<![\w])_\(', code):
+                span = _call_args_span(code, um.end() - 1)
+                if span:
+                    for sm in _concat_literal_matches(span, require_concat=True):
+                        picked.append((sm.group(2), "string", True))
+
             # 菜单选项 "Go West": 或带参数形式 "Go West"(wt="补全提示"):
             # 标题是裸字符串（Ren'Py 自动扫描，直接生效）；wt 只走 kwargs，需包 _() 写进 strings
             m = MENU_LINE.match(code)
@@ -501,12 +575,28 @@ def extract(path, include_rpyc=False):
                 picked.append((cm.group(2), "ui", True))
 
             # 任务 / POI 名称等数据文本（赋值/调用时翻译好，界面按变量名插值即为译文）
-            m = TASK_DATA_CALL.match(code)
-            if m:
-                picked.append((m.group(2), "data", True))
-            m = VSTAT_ASSIGN.match(code)
-            if m:
-                picked.append((m.group(2), "data", True))
+            # 支持纯字面量，也支持 "前缀 " + name + " 后缀" 这类拼接中的可见片段。
+            hm = _TASK_CALL_HEAD.match(code)
+            if hm:
+                span = _call_args_span(code, hm.end() - 1)
+                args = _split_top_level_args(span) if span else []
+                expr = args[0] if args else ""
+                pure = _STR_LITERAL.fullmatch(expr.strip())
+                if pure:
+                    picked.append((pure.group(2), "data", True))
+                else:
+                    for sm in _concat_literal_matches(expr):
+                        picked.append((sm.group(2), "data", True))
+            else:
+                vm = _VSTAT_HEAD.match(code)
+                if vm:
+                    expr = code[vm.end():].strip()
+                    pure = _STR_LITERAL.fullmatch(expr)
+                    if pure:
+                        picked.append((pure.group(2), "data", True))
+                    else:
+                        for sm in _concat_literal_matches(expr, is_vstat=True):
+                            picked.append((sm.group(2), "data", True))
 
             # 对白 —— 直接生效（跳过已经按菜单/界面等处理过的行）
             if not picked:
@@ -583,6 +673,12 @@ _WRAP_TASK_CALL = re.compile(
 _WRAP_VSTAT = re.compile(
     r'^(\s*\$\s*v_stats_(?:task|poi|future_tasks)_\d+\s*=\s*)(["\'])'
     + _WRAP_STR_BODY + r'\2(\s*)$')
+# 自定义 choice screen 里把菜单标题/提示拼进动态字符串：
+#   "%s {color=#33ff33}(%s){/color}" % (i.caption, i.kwargs["wt"])
+# 整串不在 strings 块里，Ren'Py 不会翻译，导致带 wt 的菜单项标题和提示都是英文。
+# 在 % 格式化前对两个变量分别包 _()，让它们各自走翻译查找。
+_MENU_DISPLAY_FMT = re.compile(
+    r'(%\s*\(\s*)(?<!_\()i\.caption(\s*,\s*)(?<!_\()i\.kwargs\s*\[\s*["\x27]wt["\x27]\s*\](\s*\))')
 
 
 def _wrap_ui_strings(path, items):
@@ -596,8 +692,10 @@ def _wrap_ui_strings(path, items):
     - 菜单选项的 wt="补全提示" 参数（菜单标题本身必须是裸字符串，不包）；
     - Tooltip("...") / tt.Action("...")（含其中 If(..., "提示", "") 的字面量）；
     - renpy.input("提示")、call_screen(..., prompt="提示")、Confirm("...")；
-    - 任务/POI 数据文本：$ task_addnew("...", n) 等纯字面量参数、$ v_stats_poi_1 = "..."。
-    对白、菜单标题、逻辑比较字符串、图片/音频路径、字典键等绝不包裹。
+    - 任务/POI 数据文本：$ task_addnew("...", n) 等纯字面量参数、$ v_stats_poi_1 = "..."；
+    - 自定义 choice screen 的动态拼接：% (i.caption, i.kwargs["wt"]) 里的两个变量各自包 _()
+      （这类修复不依赖 texts 集合，因为它们是变量引用而非字面量）。
+    对白、菜单标题（裸字符串字面量）、逻辑比较字符串、图片/音频路径、字典键等绝不包裹。
     """
     texts = set()
     for item in items:
@@ -606,13 +704,11 @@ def _wrap_ui_strings(path, items):
         text = item.get("text", "")
         if text:
             texts.add(text)
-    if not texts:
-        return {"files": [], "count": 0}
 
     changed_files = []
     changed_count = 0
 
-    def _sub_wrap(pattern, s, is_char=False, post_grp=None):
+    def _sub_wrap(pattern, s, is_char=False, post_grp=None, fn="_"):
         def repl(m):
             nonlocal changed_count
             raw = m.group(3)
@@ -623,11 +719,33 @@ def _wrap_ui_strings(path, items):
                 return m.group(0)  # 动态角色名（[persistent.y] 等）不包裹
             q = m.group(2)
             changed_count += 1
-            out = m.group(1) + "_(" + q + raw + q + ")"
+            # fn="_" 只打标记（编译期字面量，显示时由 substitute 查表，old 完全一致）；
+            # fn="__" 立即查表（数据文本/动态拼接，显示时的 key 是占位符或带标签整段，
+            # 对不上 strings 块的 old，必须用 renpy.translate_string 在赋值/拼接时取回译文）。
+            out = m.group(1) + fn + "(" + q + raw + q + ")"
             if post_grp is not None:
                 out += m.group(post_grp)
             return out
         return pattern.sub(repl, s, count=1)
+
+    def _wrap_menu_display(s):
+        """自定义 choice screen 里，% 格式化把菜单标题/提示拼成动态字符串。
+        拼接串带 {size}/{color} 标签，显示时 substitute 用它整段查表，对不上 old；
+        必须用 __() 在拼接前立即取回译文。幂等：已包 __( 的跳过，旧 _( 会升级。"""
+        nonlocal changed_count
+        if "i.caption" not in s:
+            return s
+        if "%" in s and re.search(r'(?<![\w])_\(', s):
+            s = re.sub(r'(?<![\w])_\(', '__(', s)  # 幂等升级旧的 _(
+            changed_count += 2
+
+        def repl(m):
+            nonlocal changed_count
+            changed_count += 2
+            return m.group(1) + "__(i.caption)" + m.group(2) + "__(i.kwargs[\"wt\"])" + m.group(3)
+
+        s = _MENU_DISPLAY_FMT.sub(repl, s)
+        return s
 
     def _wrap_tip_calls(s):
         """包裹 Tooltip(...) / tt.Action(...) 调用里所有命中的字符串字面量。"""
@@ -659,6 +777,58 @@ def _wrap_ui_strings(path, items):
                     s = s[:a] + "".join(pieces) + s[a + len(span):]
                     changed = True
                     break
+            if not changed:
+                return s
+
+    def _wrap_concat_data(s):
+        """包裹任务/POI 拼接表达式里的可见字面量片段（幂等）。"""
+        nonlocal changed_count
+        vm = _VSTAT_HEAD.match(s)
+        tm = _TASK_CALL_HEAD.match(s)
+        if not vm and not tm:
+            return s
+        edits = []
+        for sm in _concat_literal_matches(s, is_vstat=bool(vm)):
+            raw = sm.group(2)
+            if _unescape_literal(raw) not in texts:
+                continue
+            edits.append((sm.start(), sm.end(), sm.group(1), raw))
+        for a, b, q, raw in reversed(edits):
+            s = s[:a] + "__(" + q + raw + q + ")" + s[b:]
+            changed_count += 1
+        return s
+
+    def _wrap_underscore_concat(s):
+        """把 _(\"前缀 \" + var + \"后缀\") 改成 _(\"前缀 \") + var + _(\"后缀\")。"""
+        nonlocal changed_count
+        guard = 0
+        while True:
+            guard += 1
+            if guard > 200:
+                raise RuntimeError("wrap underscore concat loop: " + s[:300])
+            changed = False
+            for um in re.finditer(r'(?<![\w])_\(', s):
+                start = um.start()
+                open_idx = um.end() - 1
+                span = _call_args_span(s, open_idx)
+                if span is None:
+                    continue
+                edits = []
+                for sm in _concat_literal_matches(span, require_concat=True):
+                    raw = sm.group(2)
+                    if _unescape_literal(raw) not in texts:
+                        continue
+                    edits.append((sm.start(), sm.end(), sm.group(1), raw))
+                if not edits:
+                    continue
+                new_span = span
+                for a, b, q, raw in reversed(edits):
+                    new_span = new_span[:a] + "_(" + q + raw + q + ")" + new_span[b:]
+                    changed_count += 1
+                close_idx = open_idx + 1 + len(span)
+                s = s[:start] + new_span + s[close_idx + 1:]
+                changed = True
+                break
             if not changed:
                 return s
 
@@ -699,9 +869,20 @@ def _wrap_ui_strings(path, items):
                 if "call_screen(" in new_code:
                     new_code = _sub_wrap(_WRAP_PROMPT_KW, new_code)
                 new_code = _sub_wrap(_WRAP_CONFIRM, new_code)
-                new_code = _sub_wrap(_WRAP_TASK_CALL, new_code)
-                new_code = _sub_wrap(_WRAP_VSTAT, new_code, post_grp=4)
+                new_code = _sub_wrap(_WRAP_TASK_CALL, new_code, fn="__")
+                new_code = _sub_wrap(_WRAP_VSTAT, new_code, post_grp=4, fn="__")
+                new_code = _wrap_concat_data(new_code)
+                new_code = _wrap_underscore_concat(new_code)
                 new_code = _wrap_tip_calls(new_code)
+                new_code = _wrap_menu_display(new_code)
+                # 任务/POI 数据行：统一把 _( 标记升级为 __( 立即查表。
+                # 这类文本被存进变量后以 [var] 占位符形式显示，substitute 在插值前
+                # 查表，key 是占位符而非真实文本，_() 标记在此永远不生效。
+                if _VSTAT_HEAD.match(new_code) or _TASK_CALL_HEAD.match(new_code):
+                    upgraded = re.sub(r'(?<![\w])_\(', '__(', new_code)
+                    if upgraded != new_code:
+                        new_code = upgraded
+                        changed_count += 1
             if new_code != code:
                 lines[i] = new_code + comment + eol
         if lines != original:
@@ -710,6 +891,14 @@ def _wrap_ui_strings(path, items):
                 data = "".join(lines).encode("utf-8")
                 f.write((b"\xef\xbb\xbf" + data) if has_bom else data)
             changed_files.append(os.path.relpath(full, path))
+            # 脚本改写后必须让同名 .rpyc 失效。否则 Ren'Py 认为编译态仍是最新，
+            # 直接加载旧的 AST，新加的 _() 包裹不会进入运行态，界面/任务文本依旧英文。
+            stale = full + "c"
+            if os.path.isfile(stale):
+                try:
+                    os.remove(stale)
+                except Exception:
+                    pass
     return {"files": changed_files, "count": changed_count}
 
 
@@ -1398,6 +1587,15 @@ def apply_patch(path, items, lang="schinese", font_path=None,
     with open(strings_file, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     written.append(strings_file)
+    # 与 write_fonts_rpy / write_notify_rpy 一致：删掉同名编译态，强制 Ren'Py
+    # 下次启动重新编译补丁。否则陈旧的 strings.rpyc 会让新写入/补翻的译文不生效，
+    # 表现为「界面标题已是中文、动态拼接文本仍是英文」这类半生效状态。
+    strings_rpyc = strings_file + "c"
+    if os.path.exists(strings_rpyc):
+        try:
+            os.remove(strings_rpyc)
+        except Exception:
+            pass
 
     # 2) 语言切换
     lang_file = os.path.join(game_dir, "mtool_local_lang.rpy")
@@ -1407,8 +1605,21 @@ def apply_patch(path, items, lang="schinese", font_path=None,
         with open(lang_file, "w", encoding="utf-8") as f:
             f.write(_build_lang_rpy(lang, lang_toggle, lang_toggle_key))
         written.append(lang_file)
+        # 同上：语言切换脚本改写后删除陈旧编译态，避免 init 200 的逻辑不生效。
+        lang_rpyc = lang_file + "c"
+        if os.path.isfile(lang_rpyc):
+            try:
+                os.remove(lang_rpyc)
+            except Exception:
+                pass
     elif os.path.exists(lang_file):
         os.remove(lang_file)
+        lang_rpyc = lang_file + "c"
+        if os.path.isfile(lang_rpyc):
+            try:
+                os.remove(lang_rpyc)
+            except Exception:
+                pass
 
     # 3) 字体：固定使用系统微软雅黑（默认），保留原扩展名
     font_file = write_fonts_rpy(path, lang, font_path=font_path,

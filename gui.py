@@ -30,6 +30,7 @@ from tkinter import filedialog, messagebox, ttk  # noqa: E402
 from tkinter import font as tkfont  # noqa: E402
 
 import app as backend  # noqa: E402
+import drop_target  # noqa: E402  原生文件拖放（纯 ctypes，零依赖）
 from core.config import DEFAULT_PROMPT_TEMPLATE  # noqa: E402
 from core.renpy_adapter import (  # noqa: E402
     apply_patch as renpy_apply_fn,
@@ -59,8 +60,8 @@ ORANGE = "#d29922"
 ENGINE_LABELS = ("Ren'Py（译文补丁）", "Unity（实时桥接）")
 SRC_LANGS = ("ja", "en", "ko", "zh-CN", "auto")
 TGT_LANGS = ("zh-CN", "en", "ja", "ko")
-WINDOW_TITLE = "MToolLocal · 本地游戏翻译工作台"
-SINGLETON_MUTEX = "Local\\MToolLocal.Gui.Singleton"
+WINDOW_TITLE = "MToolLocal · 本地游戏翻译工作台（拖放版）"
+SINGLETON_MUTEX = "Local\\MToolLocal.DnD.Singleton"
 _singleton_handle = None  # 保持句柄存活到进程结束，防止重复打开多个 GUI 窗口
 
 STATUS_LABEL = {"queued": "排队中", "done": "已完成", "error": "失败"}
@@ -207,7 +208,41 @@ class App:
         self._load_prompt()
         self._refresh_logs(force=True)
         self._update_header_status()
+        # 原生文件拖放：整个窗口都能接收拖入的游戏目录 / game 目录 / exe
+        self._drop_cleanup = drop_target.install_drop_target(self.root, self._on_dropped_paths)
         self.root.after(250, self._tick)
+
+    def _on_dropped_paths(self, paths):
+        """资源管理器拖入路径后的处理：解析游戏根目录并自动识别引擎。"""
+        game_root, engine_hint = drop_target.resolve_dropped_game(paths)
+        if not game_root:
+            self._flash_drop_hint("未识别到游戏目录，请拖入游戏根目录、game 文件夹或游戏 exe")
+            backend.log("拖入的路径未识别为游戏目录：%s" % paths, "warn")
+            return
+        self.var_game_path.set(game_root)
+        if engine_hint:
+            label = ENGINE_LABELS[0] if engine_hint == "renpy" else ENGINE_LABELS[1]
+            self.var_engine_label.set(label)
+        backend.log("已拖入游戏目录：%s（引擎：%s）" %
+                    (game_root, engine_hint or "未识别，按当前选择"), "info")
+        self._flash_drop_hint("已载入：%s" % game_root)
+        # 自动触发一次引擎识别，省去用户再点「识别引擎」
+        try:
+            self._do_scan()
+        except Exception as exc:
+            backend.log("拖入后自动识别引擎失败：%s" % exc, "warn")
+
+    def _flash_drop_hint(self, text):
+        """短暂显示拖放反馈，几秒后恢复默认提示。"""
+        try:
+            self.drop_hint_label.config(text=text, fg=ACCENT)
+            if getattr(self, "_drop_hint_job", None):
+                self.root.after_cancel(self._drop_hint_job)
+            self._drop_hint_job = self.root.after(
+                4500, lambda: self.drop_hint_label.config(
+                    text=drop_target.DROP_HINT_DEFAULT, fg=MUTED))
+        except Exception:
+            pass
 
     def _post_ui(self, callback):
         """工作线程把回调放进队列，由主线程 _tick 取出执行（Tkinter 只能在主线程操作）。"""
@@ -488,7 +523,11 @@ class App:
         self.header_scan_btn.pack(side="left")
         self.scan_label = tk.Label(bar, textvariable=self.var_scan_label, bg=PANEL,
                                    fg=MUTED, font=self.f_small, anchor="w")
-        self.scan_label.pack(fill="x", padx=12, pady=(0, 7))
+        self.scan_label.pack(fill="x", padx=12, pady=(0, 1))
+        self.drop_hint_label = tk.Label(
+            bar, text=drop_target.DROP_HINT_DEFAULT, bg=PANEL, fg=MUTED,
+            font=self.f_small, anchor="w")
+        self.drop_hint_label.pack(fill="x", padx=12, pady=(0, 7))
 
     # ---------- 标签页 1：翻译补丁 ----------
     def _build_tab_translate(self):
@@ -761,7 +800,7 @@ class App:
 
         hint = tk.Label(card, bg=PANEL, fg=MUTED, font=self.f_small, anchor="w", justify="left",
                         text="Unity 端由 BepInEx 插件把游戏里显示的文本 POST 到 "
-                             "http://127.0.0.1:8765/api/unity/capture，再从 /api/unity/result 拉取译文。"
+                             "http://127.0.0.1:8766/api/unity/capture，再从 /api/unity/result 拉取译文。"
                              "本窗口启动时会在后台开启该本地桥接端口（不占浏览器内存）；"
                              "若提示端口被占用，说明旧版 app.py 服务仍在运行，关闭它后重试即可（只影响 Unity，Ren'Py 不受影响）。")
         hint.pack(fill="x", padx=12, pady=(0, 8))
@@ -1838,6 +1877,11 @@ class App:
             except Exception:
                 pass
         self._closed = True
+        try:
+            if getattr(self, "_drop_cleanup", None):
+                self._drop_cleanup()
+        except Exception:
+            pass
         if self.httpd is not None:
             try:
                 threading.Thread(target=self.httpd.shutdown, daemon=True).start()

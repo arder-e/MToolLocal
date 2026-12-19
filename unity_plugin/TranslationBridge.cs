@@ -22,7 +22,7 @@ public class TranslationBridge : BaseUnityPlugin
     private void Awake()
     {
         instance = this;
-        string endpoint = Config.Bind("General", "Endpoint", "http://127.0.0.1:8765",
+        string endpoint = Config.Bind("General", "Endpoint", "http://127.0.0.1:8766",
             "MToolLocal backend address").Value;
         Endpoint = endpoint.TrimEnd('/');
         FontFamily = Config.Bind("General", "FontFamily", "",
@@ -49,7 +49,7 @@ public class TranslationBridge : BaseUnityPlugin
         Logger.LogInfo("MToolLocal bridge loaded. Endpoint=" + Endpoint);
     }
 
-    public static string Endpoint = "http://127.0.0.1:8765";
+    public static string Endpoint = "http://127.0.0.1:8766";
     private static string FontFamily = "";
 
     private static string Hash(string text)

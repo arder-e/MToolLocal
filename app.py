@@ -48,7 +48,7 @@ def _default_data_dir():
 DATA_DIR = _default_data_dir()
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 DB_PATH = os.path.join(DATA_DIR, "translations.db")
-PORT = int(os.environ.get("MTOOLLOCAL_PORT", "8765"))
+PORT = int(os.environ.get("MTOOLLOCAL_PORT", "8766"))
 
 logs = deque(maxlen=300)
 logs_lock = threading.RLock()
