@@ -7,6 +7,7 @@ import pickletools
 import re
 import shutil
 import time
+import warnings
 import zlib
 
 try:
@@ -19,13 +20,41 @@ except Exception:  # 允许作为独立模块导入
 # screen 中裸写的 text/textbutton/label 字符串不会被翻译，必须先包上 _()。
 # 所有字符串字面量都按「反斜杠转义」规则匹配：\\. 先把 \" \' \\ 等转义对整体吃掉，
 # 否则含转义引号的文本（如 "considered \"non-canon\""、"\"Cheats\" section"）会被截断。
+# 对白行：「说话人 "文本"」。有些游戏脚本省略说话人与引号之间的空格（如 mc"It's okay..."），
+# 所以说话人后的空白可有可无；尾部允许 (multiple=2) 之类的参数、with/if/id 等修饰和注释。
 SAY_LINE = re.compile(
-    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s+)?(["\'])((?:\\.|(?!\1).){2,500})\1'
-    r'(?:\s+(?:id|if|from|with|at|behind|as)\b.*)?$'
+    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s*)?(["\'])((?:\\.|(?!\1).){2,500})\1'
+    r'(?:\s*\([^()]*\))?'
+    r'(?:\s+(?:id|if|from|with|at|behind|as|nointeract)\b.*)?'
+    r'\s*(?:#.*)?$'
 )
 UNDERSCORE_STRING = re.compile(r'(?<![\w])_\(\s*(["\'])((?:\\.|(?!\1).){2,500})\1\s*\)')
-MENU_LINE = re.compile(r'^\s*(["\'])((?:\\.|(?!\1).){1,200})\1\s*:\s*(?:#.*)?$')
+# 菜单选项："caption": 或带参数形式 "caption"(wt="补全提示"):（参数里 wt 的文本需另外包裹）
+MENU_LINE = re.compile(
+    r'^\s*(["\'])((?:\\.|(?!\1).){1,400})\1\s*(?:\((.*)\))?\s*:\s*(?:#.*)?$')
+MENU_WT = re.compile(r'\bwt\s*=\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
 UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:\\.|(?!\2).){1,400})\2')
+# 括号包裹的界面文本：textbutton ("Restore Default") action ...
+PAREN_UI_LINE = re.compile(
+    r'^\s*(text|textbutton|label|button)\s+\(\s*(["\'])((?:\\.|(?!\2).){1,400})\2\s*\)')
+# screen 的 tooltip 属性：可以独占一行，也可以接在 textbutton 行尾（如 ... tooltip "说明文本"）
+TOOLTIP_LITERAL = re.compile(r'\btooltip\s+(["\'])((?:\\.|(?!\1).){1,400})\1')
+# show text "字幕文字"（Text 显示对象，Ren'Py 不会自动翻译）
+SHOW_TEXT_LINE = re.compile(r'^\s*show\s+text\s+(["\'])((?:\\.|(?!\1).){1,400})\1')
+# 菜单悬停提示：default tt = Tooltip("...") / hovered tt.Action("..." + If(..., "提示", ""))
+TIP_CALL = re.compile(r'\b(?:Tooltip|tt\.Action)\s*\(')
+# 输入框提示：$ name = renpy.input("...")；call_screen(..., prompt="...")
+INPUT_CALL = re.compile(r'\brenpy\.input\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
+PROMPT_KWARG = re.compile(r'\bprompt\s*=\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
+CONFIRM_CALL = re.compile(r'\bConfirm\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
+# 任务/POI 名称等数据文本（之后由任务界面按变量名插值显示，需要赋值时就翻译好）
+TASK_DATA_CALL = re.compile(
+    r'^\s*\$\s*(?:task_addnew|task_addfuturetask|task_addpoi)\(\s*'
+    r'(["\'])((?:\\.|(?!\1).){2,400})\1(?=\s*[,)])')
+VSTAT_ASSIGN = re.compile(
+    r'^\s*\$\s*v_stats_(?:task|poi|future_tasks)_\d+\s*=\s*'
+    r'(["\'])((?:\\.|(?!\1).){2,400})\1\s*(?:#.*)?$')
+_STR_LITERAL = re.compile(r'(["\'])((?:\\.|(?!\1).){1,400})\1')
 # 函数调用里的可见提示：renpy.notify("...") / renpy.notify(_("..."))
 NOTIFY_CALL = re.compile(
     r"""\brenpy\.notify\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1).){1,300})\1""")
@@ -51,13 +80,17 @@ size spacing padding margins color background bar_vertical bar_horizontal
 thumb base_bar first_layer last_layer
 """.split())
 
-_PREFIX = re.compile(r'^\s*([A-Za-z_][\w\[\]\.]*)\s+')
+_PREFIX = re.compile(r'^\s*([A-Za-z_][\w\[\]\.]*)')
 
 KIND_LABEL = {
     "say": "对白",
     "string": "_() 字符串",
     "menu": "菜单选项",
     "ui": "界面文本(需包裹)",
+    "menu_tip": "选项提示(需包裹)",
+    "tip": "提示框/悬停(需包裹)",
+    "input": "输入框提示(需包裹)",
+    "data": "任务/数据文本(需包裹)",
     "character": "角色名(需包裹)",
     "notify": "通知/提示(运行时)",
 }
@@ -247,7 +280,12 @@ def _unescape_literal(raw):
     raw = raw or ""
     for quote in ('"', "'"):
         try:
-            value = ast.literal_eval(quote + raw + quote)
+            # 游戏脚本里可能有 \/ 等非标准转义，literal_eval 会打印 SyntaxWarning，
+            # 静默处理即可（失败时下面的手工去转义兜底）。
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
+                value = ast.literal_eval(quote + raw + quote)
             if isinstance(value, str):
                 return value
         except Exception:
@@ -256,12 +294,18 @@ def _unescape_literal(raw):
 
 
 def _notify_from_text(content):
-    """从脚本源码文本里找 renpy.notify("...") 的字面量参数。"""
+    """从脚本源码文本里找 renpy.notify("...") 的字面量参数。
+
+    返回 [(text, is_prefix)]：当字面量后面紧跟 "+"（如 renpy.notify("Task added: "+name)）
+    时 is_prefix=True —— 运行时消息 = 前缀译文 + 变量内容，需要在运行时按前缀匹配替换。
+    """
     out = []
-    for m in NOTIFY_CALL.finditer(content or ""):
+    src = content or ""
+    for m in NOTIFY_CALL.finditer(src):
         text = _unescape_literal(m.group(2))
         if _valid_text(text):
-            out.append(text)
+            rest = src[m.end():].lstrip()
+            out.append((text, rest.startswith("+")))
     return out
 
 
@@ -274,6 +318,20 @@ def _collect_notify_items(path):
     items = []
     seen = set()
     seen_files = set()
+
+    def add(text, is_prefix, rel, source):
+        if text in seen:
+            return
+        seen.add(text)
+        it = {
+            "file": rel, "line": 0, "text": text, "kind": "notify",
+            "kind_label": KIND_LABEL["notify"], "needs_wrap": False,
+            "source": source, "key": "notify:%s:%s" % (rel, text[:40])
+        }
+        if is_prefix:
+            it["prefix"] = True   # 运行时按前缀匹配：译文前缀 + 剩余文本
+        items.append(it)
+
     # 1) 明文 .rpy
     for file in _rpy_files(path):
         seen_files.add(os.path.abspath(file))
@@ -282,15 +340,8 @@ def _collect_notify_items(path):
         except Exception:
             continue
         rel = os.path.relpath(file, path)
-        for text in _notify_from_text(content):
-            if text in seen:
-                continue
-            seen.add(text)
-            items.append({
-                "file": rel, "line": 0, "text": text, "kind": "notify",
-                "kind_label": KIND_LABEL["notify"], "needs_wrap": False,
-                "source": "rpy", "key": "notify:%s:%s" % (rel, text[:40])
-            })
+        for text, is_prefix in _notify_from_text(content):
+            add(text, is_prefix, rel, "rpy")
     # 2) .rpyc（只有编译脚本的游戏，如 engine/battle/char_story.rpyc）
     for file in _rpyc_files(path):
         if os.path.abspath(file) in seen_files:
@@ -299,21 +350,64 @@ def _collect_notify_items(path):
         for chunk in _rpyc_unicode_strings(file):
             if "renpy.notify(" not in chunk:
                 continue
-            for text in _notify_from_text(chunk):
-                if text in seen:
-                    continue
-                seen.add(text)
-                items.append({
-                    "file": rel, "line": 0, "text": text, "kind": "notify",
-                    "kind_label": KIND_LABEL["notify"], "needs_wrap": False,
-                    "source": "rpyc", "key": "notify:%s:%s" % (rel, text[:40])
-                })
+            for text, is_prefix in _notify_from_text(chunk):
+                add(text, is_prefix, rel, "rpyc")
     return items
+
+
+def _split_comment(line):
+    """拆成 (代码部分, # 注释部分)：忽略引号内的 #，正确处理反斜杠转义。"""
+    i = 0
+    n = len(line)
+    quote = None
+    while i < n:
+        c = line[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        else:
+            if c in "\"'":
+                quote = c
+            elif c == "#":
+                return line[:i], line[i:]
+        i += 1
+    return line, ""
+
+
+def _call_args_span(text, open_idx):
+    """从 '(' 位置开始找配对的 ')'，返回括号内部文本；不配对则返回 None。"""
+    depth = 0
+    quote = None
+    i = open_idx
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        else:
+            if c in "\"'":
+                quote = c
+            elif c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1:i]
+        i += 1
+    return None
 
 
 def extract(path, include_rpyc=False):
     """
-    抽取 Ren'Py 中可翻译的文本：对白 / _() / 菜单 / 界面文本 / 角色名。
+    抽取 Ren'Py 中可翻译的文本：对白 / _() / 菜单 / 界面文本 / 角色名 /
+    提示与输入框 / 任务数据文本等。
     include_rpyc=True 时额外从 .rpyc 编译脚本补充提取（无需运行游戏）。
     """
     result = []
@@ -345,42 +439,88 @@ def extract(path, include_rpyc=False):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            # 去掉行尾注释：注释里的引号文字不参与提取（引号内的 # 不受影响）
+            code, _comment = _split_comment(line)
 
             picked = []  # (text, kind, needs_wrap)
 
             # 已包裹的角色名 Character(_("...")) —— 已进 strings 块，仍归角色名
-            for m in CHARACTER_WRAPPED_NAME.finditer(line):
+            for m in CHARACTER_WRAPPED_NAME.finditer(code):
                 picked.append((m.group(2), "character", False))
 
             # 角色名 Character("...") —— 需包裹 _() 才能进 strings 块
-            for m in CHARACTER_NAME.finditer(line):
+            for m in CHARACTER_NAME.finditer(code):
                 picked.append((m.group(2), "character", True))
 
             # 已用 _() 包裹的字符串 —— 直接生效
-            for m in UNDERSCORE_STRING.finditer(line):
+            for m in UNDERSCORE_STRING.finditer(code):
                 picked.append((m.group(2), "string", False))
 
-            # 菜单选项 "Go West": —— Ren'Py 自动扫描，直接生效
-            m = MENU_LINE.match(line)
+            # 菜单选项 "Go West": 或带参数形式 "Go West"(wt="补全提示"):
+            # 标题是裸字符串（Ren'Py 自动扫描，直接生效）；wt 只走 kwargs，需包 _() 写进 strings
+            m = MENU_LINE.match(code)
             if m:
                 picked.append((m.group(2), "menu", False))
+                for wm in MENU_WT.finditer(m.group(3) or ""):
+                    picked.append((wm.group(2), "menu_tip", True))
 
-            # screen 里的裸界面文本 —— 需包裹 _()
-            m = UI_LINE.match(line)
+            # screen 里的裸界面文本（行首 text/textbutton/label/button，含括号包裹形式）—— 需包裹 _()
+            m = UI_LINE.match(code)
+            if m:
+                picked.append((m.group(3), "ui", True))
+            m = PAREN_UI_LINE.match(code)
             if m:
                 picked.append((m.group(3), "ui", True))
 
-            # 对白 —— 直接生效
+            # tooltip 属性（行首独占一行，或接在 textbutton 行尾）—— 需包裹 _()
+            for tm in TOOLTIP_LITERAL.finditer(code):
+                picked.append((tm.group(2), "ui", True))
+
+            # show text "字幕" —— Text 显示对象，Ren'Py 不会自动翻译，需包裹 _()
+            m = SHOW_TEXT_LINE.match(code)
+            if m:
+                picked.append((m.group(2), "ui", True))
+
+            # 悬停提示：Tooltip("...") / tt.Action("..." + If(..., "提示", ""))
+            for cm in TIP_CALL.finditer(code):
+                span = _call_args_span(code, cm.end() - 1)
+                if not span:
+                    continue
+                for sm in _STR_LITERAL.finditer(span):
+                    picked.append((sm.group(2), "tip", True))
+
+            # 输入框提示：renpy.input("...")、call_screen(..., prompt="...")
+            for im in INPUT_CALL.finditer(code):
+                picked.append((im.group(2), "input", True))
+            if "call_screen(" in code:
+                for pm in PROMPT_KWARG.finditer(code):
+                    picked.append((pm.group(2), "input", True))
+
+            # 确认对话框 Confirm("...")
+            for cm in CONFIRM_CALL.finditer(code):
+                picked.append((cm.group(2), "ui", True))
+
+            # 任务 / POI 名称等数据文本（赋值/调用时翻译好，界面按变量名插值即为译文）
+            m = TASK_DATA_CALL.match(code)
+            if m:
+                picked.append((m.group(2), "data", True))
+            m = VSTAT_ASSIGN.match(code)
+            if m:
+                picked.append((m.group(2), "data", True))
+
+            # 对白 —— 直接生效（跳过已经按菜单/界面等处理过的行）
             if not picked:
-                m = SAY_LINE.match(line)
+                m = SAY_LINE.match(code)
                 if m:
                     # 排除 `scrollbars "vertical"` 这类语句属性被误判为对白
-                    pm = _PREFIX.match(line)
+                    pm = _PREFIX.match(code)
                     if not (pm and pm.group(1) in RENPY_KEYWORDS):
                         picked.append((m.group(2), "say", False))
 
             for text, kind, needs_wrap in picked:
-                text = text.replace('\\"', '"').replace("\\'", "'")
+                # 按 Python/Ren'Py 转义规则还原成真实文本（\" -> "、\n -> 换行 等）：
+                # strings 块的 old/new 是 Ren'Py 字符串字面量，必须与运行时文本一致才能命中
+                text = _unescape_literal(text)
                 if not _valid_text(text):
                     continue
                 # 与任意角色定义同名的文本统一归为“角色名”，避免同名被当成普通字符串翻译
@@ -415,24 +555,49 @@ def extract(path, include_rpyc=False):
 # 界面语句：text / textbutton / label / button / tooltip 后的第一个字面量
 # 字符串体内必须允许反斜杠转义（\" \' \\ 等），否则 "considered \"non-canon\"..." 这类
 # 含转义引号的字符串会在转义引号处被截断，_() 插进字符串中间导致脚本语法错误。
-_WRAP_STR_BODY = r'((?:\\.|(?!\2).){1,400})'
+# 每个包裹正则都按「前置部分(1) + 引号(2) + 字符串体(3)」分组，便于统一替换为 前置 + _("...")。
+_WRAP_STR_BODY = r'((?:\\.|(?!\2).){1,500})'
 _WRAP_UI_STMT = re.compile(
     r'^(\s*(?:text|textbutton|label|button|tooltip)\s+)(["\'])' + _WRAP_STR_BODY + r'\2')
+# 括号包裹的界面文本：textbutton ("Restore Default") -> textbutton (_("Restore Default"))
+_WRAP_PAREN_UI = re.compile(
+    r'^(\s*(?:text|textbutton|label|button)\s+\(\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
 # 角色定义：Character("Name", ...)
 _WRAP_CHAR_DEF = re.compile(
     r'(\bCharacter\(\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
-_WRAP_SKIP_STMT = re.compile(
-    r'^\s*(?:\$|python\b|init\s+python\b|def\b|class\b)')
+# 菜单选项参数：wt="补全提示" -> wt=_("补全提示")
+_WRAP_WT = re.compile(r'(\bwt\s*=\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
+# tooltip 属性（行首独占一行，或接在 textbutton 行尾）：tooltip "说明" -> tooltip _("说明")
+_WRAP_TOOLTIP = re.compile(r'(\btooltip\s+)(["\'])' + _WRAP_STR_BODY + r'\2')
+# show text "字幕" -> show text _("字幕")
+_WRAP_SHOW_TEXT = re.compile(r'^(\s*show\s+text\s+)(["\'])' + _WRAP_STR_BODY + r'\2')
+# renpy.input("提示") -> renpy.input(_("提示")); call_screen(..., prompt="提示")
+_WRAP_INPUT = re.compile(r'(\brenpy\.input\(\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
+_WRAP_PROMPT_KW = re.compile(r'(\bprompt\s*=\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
+# Confirm("...") -> Confirm(_("..."))
+_WRAP_CONFIRM = re.compile(r'(\bConfirm\(\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
+# 任务 / POI 名称数据：$ task_addnew("...", n) / $ v_stats_poi_1 = "..."
+_WRAP_TASK_CALL = re.compile(
+    r'^(\s*\$\s*(?:task_addnew|task_addfuturetask|task_addpoi)\(\s*)(["\'])'
+    + _WRAP_STR_BODY + r'\2(?=\s*[,)])')
+_WRAP_VSTAT = re.compile(
+    r'^(\s*\$\s*v_stats_(?:task|poi|future_tasks)_\d+\s*=\s*)(["\'])'
+    + _WRAP_STR_BODY + r'\2(\s*)$')
 
 
 def _wrap_ui_strings(path, items):
-    """把裸界面字符串包上 _()，让 strings 块生效。幂等，写前备份。
+    """把裸界面/提示/数据字符串包上 _()，让 strings 块生效。幂等，写前备份。
 
     只包裹明确安全的语法位置，绝不全局替换字面量：
-    - 界面语句行首：text "..." / textbutton "..." / label "..." / button "..." / tooltip "..."；
-    - 角色定义 Character("Name", ...) 的第一个参数。
-    菜单选项（"India":）、$ 赋值/函数调用（repadd("India", ...)）、列表/字典里的数据字符串、
-    对白都不能包 _()——菜单项包了会报 expected menuitem，数据值包了会被翻译后污染逻辑。
+    - 界面语句行首：text "..." / textbutton "..." / label "..." / button "..." / tooltip "..."，
+      以及括号形式 textbutton ("...")；
+    - tooltip 属性（行首独占或接在 textbutton 行尾）、show text "字幕"；
+    - 角色定义 Character("Name", ...) 的第一个参数；
+    - 菜单选项的 wt="补全提示" 参数（菜单标题本身必须是裸字符串，不包）；
+    - Tooltip("...") / tt.Action("...")（含其中 If(..., "提示", "") 的字面量）；
+    - renpy.input("提示")、call_screen(..., prompt="提示")、Confirm("...")；
+    - 任务/POI 数据文本：$ task_addnew("...", n) 等纯字面量参数、$ v_stats_poi_1 = "..."。
+    对白、菜单标题、逻辑比较字符串、图片/音频路径、字典键等绝不包裹。
     """
     texts = set()
     for item in items:
@@ -446,6 +611,57 @@ def _wrap_ui_strings(path, items):
 
     changed_files = []
     changed_count = 0
+
+    def _sub_wrap(pattern, s, is_char=False, post_grp=None):
+        def repl(m):
+            nonlocal changed_count
+            raw = m.group(3)
+            text = _unescape_literal(raw)
+            if text not in texts:
+                return m.group(0)
+            if is_char and ("[" in text or "{" in text):
+                return m.group(0)  # 动态角色名（[persistent.y] 等）不包裹
+            q = m.group(2)
+            changed_count += 1
+            out = m.group(1) + "_(" + q + raw + q + ")"
+            if post_grp is not None:
+                out += m.group(post_grp)
+            return out
+        return pattern.sub(repl, s, count=1)
+
+    def _wrap_tip_calls(s):
+        """包裹 Tooltip(...) / tt.Action(...) 调用里所有命中的字符串字面量。"""
+        nonlocal changed_count
+        while True:
+            changed = False
+            for cm in TIP_CALL.finditer(s):
+                open_idx = cm.end() - 1
+                span = _call_args_span(s, open_idx)
+                if span is None:
+                    continue
+                pieces = []
+                last = 0
+                for sm in _STR_LITERAL.finditer(span):
+                    raw = sm.group(2)
+                    text = _unescape_literal(raw)
+                    if text not in texts:
+                        continue
+                    if span[:sm.start()].rstrip().endswith("_("):
+                        continue  # 已包裹
+                    q = sm.group(1)
+                    pieces.append(span[last:sm.start()])
+                    pieces.append("_(" + q + raw + q + ")")
+                    last = sm.end()
+                    changed_count += 1
+                if pieces:
+                    pieces.append(span[last:])
+                    a = open_idx + 1
+                    s = s[:a] + "".join(pieces) + s[a + len(span):]
+                    changed = True
+                    break
+            if not changed:
+                return s
+
     files = _rpy_files(path)
     for full in files:
         try:
@@ -456,33 +672,38 @@ def _wrap_ui_strings(path, items):
         except Exception:
             continue
         original = list(lines)
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if (not stripped or stripped.startswith("#")
-                    or _WRAP_SKIP_STMT.match(line)):
+        for i, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
                 continue
-            if MENU_LINE.match(line):
-                continue  # 菜单选项必须是裸字符串字面量
-
-            def repl(m, is_char=False):
-                nonlocal changed_count
-                raw = m.group(3)
-                text = raw.replace('\\"', '"').replace("\\'", "'")
-                if text not in texts:
-                    return m.group(0)
-                if is_char and ("[" in text or "{" in text):
-                    return m.group(0)  # 动态角色名（[persistent.y] 等）不包裹
-                body = m.group(2) + raw + m.group(2)
-                if is_char:
-                    changed_count += 1
-                    return m.group(1) + "_(" + body + ")"
-                # 界面语句：不能把整行后面的内容吞掉，只替换关键字+字面量这一段
-                changed_count += 1
-                return m.group(1) + "_(" + body + ")"
-
-            line = _WRAP_UI_STMT.sub(lambda m: repl(m, False), line, count=1)
-            line = _WRAP_CHAR_DEF.sub(lambda m: repl(m, True), line, count=1)
-            lines[i] = line
+            line = raw_line
+            eol = ""
+            if line.endswith("\r\n"):
+                line, eol = line[:-2], "\r\n"
+            elif line.endswith("\n") or line.endswith("\r"):
+                line, eol = line[:-1], line[-1]
+            code, comment = _split_comment(line)
+            if not code.strip():
+                continue
+            new_code = code
+            if MENU_LINE.match(new_code):
+                # 菜单标题保持裸字符串；只包裹 wt 参数里的提示文本
+                new_code = _sub_wrap(_WRAP_WT, new_code)
+            else:
+                new_code = _sub_wrap(_WRAP_UI_STMT, new_code)
+                new_code = _sub_wrap(_WRAP_PAREN_UI, new_code)
+                new_code = _sub_wrap(_WRAP_CHAR_DEF, new_code, is_char=True)
+                new_code = _sub_wrap(_WRAP_TOOLTIP, new_code)
+                new_code = _sub_wrap(_WRAP_SHOW_TEXT, new_code)
+                new_code = _sub_wrap(_WRAP_INPUT, new_code)
+                if "call_screen(" in new_code:
+                    new_code = _sub_wrap(_WRAP_PROMPT_KW, new_code)
+                new_code = _sub_wrap(_WRAP_CONFIRM, new_code)
+                new_code = _sub_wrap(_WRAP_TASK_CALL, new_code)
+                new_code = _sub_wrap(_WRAP_VSTAT, new_code, post_grp=4)
+                new_code = _wrap_tip_calls(new_code)
+            if new_code != code:
+                lines[i] = new_code + comment + eol
         if lines != original:
             shutil.copy2(full, full + ".bak." + str(int(time.time())))
             with open(full, "wb") as f:
@@ -804,19 +1025,21 @@ def _notify_source_regex(src):
     return "^" + "".join(parts) + "$", groups
 
 
-def write_notify_rpy(path, notify_pairs, lang="schinese"):
+def write_notify_rpy(path, notify_pairs, lang="schinese", notify_prefix_pairs=None):
     """生成 game/mtool_local_notify.rpy：在运行时把 renpy.notify(...) 的消息换成译文。
 
     renpy.notify("...") 的裸字符串不会被 strings 块翻译（没经过 _()），而很多游戏只发布
-    .rpyc、无法在源码里补 _()；这里在初始化后包装 renpy.notify，按原文精确/格式匹配替
+    .rpyc、无法在源码里补 _()；这里在初始化后包装 renpy.notify，按原文精确/前缀/格式匹配替
     换。只在当前语言为补丁语言时生效，不影响 F8 切回原语言。
+    前缀映射用于 renpy.notify("Task added: " + task_name) 这类拼接消息：消息以译文前缀开头时，
+    返回「译文前缀 + 剩余文本」。
     与已有映射合并：只翻译/写入一部分条目时不会丢掉之前写好的通知译文。
     """
     game_dir = os.path.join(path, "game")
     if not os.path.isdir(game_dir):
         game_dir = path
     target = os.path.join(game_dir, "mtool_local_notify.rpy")
-    old_exact, old_patterns = _read_notify_file(path)
+    old_exact, old_patterns, old_prefixes = _read_notify_file(path)
     exact = {}
     for src0, dst0 in old_exact.items():
         if validate_translation(src0, dst0):
@@ -824,9 +1047,30 @@ def write_notify_rpy(path, notify_pairs, lang="schinese"):
     patterns = []
     for rx, dst, src in old_patterns:
         patterns.append((rx, dst, src))
+    prefixes = []
+    for src0, dst0 in old_prefixes:
+        if validate_translation(src0, dst0):
+            prefixes.append((src0, dst0))
+    # 拼接前缀（"Task added: " + var）
+    for src, dst in (notify_prefix_pairs or []):
+        if not src or not dst:
+            continue
+        exact.pop(src, None)
+        for i in range(len(patterns) - 1, -1, -1):
+            if patterns[i][2] == src:
+                patterns.pop(i)
+        replaced = False
+        for i, (ps, _pd) in enumerate(prefixes):
+            if ps == src:
+                prefixes[i] = (src, dst)
+                replaced = True
+                break
+        if not replaced:
+            prefixes.append((src, dst))
     for src, dst in notify_pairs:
         if not src or not dst:
             continue
+        prefixes = [(ps, pd) for ps, pd in prefixes if ps != src]
         fmt_ok = False
         rx = ""
         if _NOTIFY_SPEC.search(src):
@@ -848,7 +1092,7 @@ def write_notify_rpy(path, notify_pairs, lang="schinese"):
                     patterns.pop(i)
                     break
             exact[src] = dst
-    if not exact and not patterns:
+    if not exact and not patterns and not prefixes:
         for f in (target, target + "c"):
             if os.path.exists(f):
                 try:
@@ -859,7 +1103,8 @@ def write_notify_rpy(path, notify_pairs, lang="schinese"):
     if os.path.exists(target):
         shutil.copy2(target, target + ".bak." + str(int(time.time())))
     data_json = {"exact": exact,
-                 "patterns": [[rx, dst, src] for rx, dst, src in patterns]}
+                 "patterns": [[rx, dst, src] for rx, dst, src in patterns],
+                 "prefixes": [[s, d] for s, d in prefixes]}
     lines = [
         "# Generated by MToolLocal. Runtime translation for renpy.notify(...) messages.",
         _NOTIFY_JSON_MARK + json.dumps(data_json, ensure_ascii=False),
@@ -872,6 +1117,12 @@ def write_notify_rpy(path, notify_pairs, lang="schinese"):
         lines.append("        %r: %r," % (src, dst))
     lines += [
         "    }",
+        "    _MTOOL_NOTIFY_PREFIXES = [",
+    ]
+    for src, dst in prefixes:
+        lines.append("        (%r, %r)," % (src, dst))
+    lines += [
+        "    ]",
         "    _MTOOL_NOTIFY_PATTERNS = [",
     ]
     for rx, dst, _src in patterns:
@@ -898,6 +1149,9 @@ def write_notify_rpy(path, notify_pairs, lang="schinese"):
         "            return message",
         "        if message in _MTOOL_NOTIFY_EXACT:",
         "            return _MTOOL_NOTIFY_EXACT[message]",
+        "        for _p, _d in _MTOOL_NOTIFY_PREFIXES:",
+        "            if message.startswith(_p):",
+        "                return _d + message[len(_p):]",
         "        for _rx, _fmt in _MTOOL_NOTIFY_PATTERNS:",
         "            _m = _rx.match(message)",
         "            if _m:",
@@ -974,14 +1228,14 @@ _NOTIFY_PAT_LINE = re.compile(
 
 
 def _read_notify_file(path):
-    """返回 (exact {src: dst}, patterns [(regex, dst, src)])，兼容新旧生成格式。"""
+    """返回 (exact {src: dst}, patterns [(regex, dst, src)], prefixes [(src_prefix, dst_prefix)])。"""
     f = _notify_file(path)
     if not os.path.isfile(f):
-        return {}, []
+        return {}, [], []
     try:
         text = open(f, "rb").read().decode("utf-8-sig", "replace")
     except Exception:
-        return {}, []
+        return {}, [], []
     for line in text.splitlines():
         if line.startswith(_NOTIFY_JSON_MARK):
             try:
@@ -994,9 +1248,13 @@ def _read_notify_file(path):
                 for p in data.get("patterns") or []:
                     if isinstance(p, (list, tuple)) and len(p) >= 2 and p[0] and p[1]:
                         pats.append((str(p[0]), str(p[1]), str(p[2]) if len(p) > 2 else ""))
-                return ex, pats
+                prefs = []
+                for p in data.get("prefixes") or []:
+                    if isinstance(p, (list, tuple)) and len(p) >= 2 and p[0] and p[1]:
+                        prefs.append((str(p[0]), str(p[1])))
+                return ex, pats, prefs
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items() if k and v}, []
+                return {str(k): str(v) for k, v in data.items() if k and v}, [], []
             break
     exact = {}
     patterns = []
@@ -1020,13 +1278,15 @@ def _read_notify_file(path):
                 continue
             if isinstance(rx, str) and isinstance(dst, str) and rx and dst:
                 patterns.append((rx, dst, ""))
-    return exact, patterns
+    return exact, patterns, []
 
 
 def read_notify_rpy(path):
-    """读取已有运行时通知映射 {原文: 译文}。"""
-    exact, patterns = _read_notify_file(path)
+    """读取已有运行时通知映射 {原文: 译文}（含前缀映射的原文前缀）。"""
+    exact, patterns, prefixes = _read_notify_file(path)
     out = dict(exact)
+    for src, dst in prefixes:
+        out.setdefault(src, dst)
     for _rx, dst, src in patterns:
         if src and src not in out:
             out[src] = dst
@@ -1086,6 +1346,7 @@ def apply_patch(path, items, lang="schinese", font_path=None,
     added = 0
     updated = 0
     notify_pairs = []
+    notify_prefix_pairs = []
     notify_skipped = 0
     for item in items:
         src = item.get("text", "") if isinstance(item, dict) else str(item)
@@ -1095,7 +1356,10 @@ def apply_patch(path, items, lang="schinese", font_path=None,
         # renpy.notify 提示走运行时映射，不写 strings 块（没经过 _() 不会生效）
         if isinstance(item, dict) and item.get("kind") == "notify":
             if validate_translation(src, dst):
-                notify_pairs.append((src, dst))
+                if item.get("prefix"):
+                    notify_prefix_pairs.append((src, dst))
+                else:
+                    notify_pairs.append((src, dst))
             else:
                 notify_skipped += 1
             continue
@@ -1154,7 +1418,7 @@ def apply_patch(path, items, lang="schinese", font_path=None,
         written.append(font_file)
 
     # 4) 通知/提示文本运行时翻译（renpy.notify）——同样与已有映射合并
-    notify_file = write_notify_rpy(path, notify_pairs, lang)
+    notify_file = write_notify_rpy(path, notify_pairs, lang, notify_prefix_pairs)
     if notify_file:
         written.append(notify_file)
     notify_total = len(read_notify_rpy(path))
