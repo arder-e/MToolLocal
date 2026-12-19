@@ -24,7 +24,7 @@ import time
 import urllib.parse
 
 from .errors import TranslationCancelled
-from .renpy_adapter import TOKEN, has_translatable_text, tags_of
+from .renpy_adapter import TOKEN, has_translatable_text, is_prompt_leak, tags_of
 
 GOOGLE_URL = "https://translate.googleapis.com/translate_a/single"
 MS_URL = "https://edge.microsoft.com/translate/translatetext"
@@ -439,7 +439,8 @@ def _preserve_tokens(text, call_many, cfg, cancel=None):
     if not has_translatable_text(text):
         return text
     first = call_many([text], cfg, cancel)[0]
-    if first.strip() and tags_of(first) == tags_of(text):
+    if (first.strip() and tags_of(first) == tags_of(text)
+            and not is_prompt_leak(text, first)):
         return first.strip()
     parts = _TOKEN_PARTS.split(text)
     idxs = [i for i, p in enumerate(parts)
@@ -453,6 +454,8 @@ def _preserve_tokens(text, call_many, cfg, cancel=None):
     result = "".join(out_parts).strip()
     if tags_of(result) != tags_of(text):
         raise ProviderError("译文破坏了控制符/变量占位符，已丢弃", retry=True)
+    if is_prompt_leak(text, result):
+        raise ProviderError("翻译接口返回了异常提示文本，已丢弃", retry=True)
     return result
 
 

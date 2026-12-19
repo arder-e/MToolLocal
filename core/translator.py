@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .lmstudio import LMStudioClient, TranslationCancelled
-from .renpy_adapter import has_translatable_text
+from .renpy_adapter import has_translatable_text, validate_translation
 from .store import Store
 
 
@@ -39,6 +39,8 @@ class Translator:
             try:
                 if has_translatable_text(text):
                     result = self.client.translate(text, cfg, context)
+                    if not validate_translation(text, result):
+                        raise RuntimeError("译文破坏了控制符/变量占位符或返回了异常提示文本，已丢弃")
                 else:
                     # 纯占位符/纯符号/单字母：原样保留，不送翻译（也不复用旧缓存）
                     result = text
@@ -64,7 +66,7 @@ class Translator:
                 self.jobs[key] = {"status": "done", "text": text, "source": text}
             return {"key": key, "status": "done", "text": text, "cached": True}
         cached = self.store.get(key)
-        if cached is not None:
+        if cached is not None and validate_translation(text, cached):
             with self.jobs_lock:
                 self.jobs[key] = {"status": "done", "text": cached, "source": text}
             return {"key": key, "status": "done", "text": cached, "cached": True}
@@ -87,7 +89,7 @@ class Translator:
         if job and job.get("status") == "error":
             return {"key": key, "status": "error", "error": job.get("error", "")}
         cached = self.store.get(key)
-        if cached is not None:
+        if cached is not None and validate_translation(job.get("source", "") if job else "", cached):
             return {"key": key, "status": "done", "text": cached}
         return {"key": key, "status": "queued", "text": None}
 
@@ -166,6 +168,8 @@ class Translator:
                         }
                     else:
                         cached = self.store.get(key)
+                        if cached is not None and not validate_translation(text, cached):
+                            cached = None  # 旧版本留下的坏缓存（如把提示词当译文）：忽略并重译
                         if cached is not None:
                             task["results"][i] = {
                                 "key": key, "source": text, "text": cached, "cached": True
@@ -177,6 +181,8 @@ class Translator:
                                                            cancel=task["cancel"])
                             if task["cancel"].is_set():
                                 return
+                            if not validate_translation(text, result):
+                                raise RuntimeError("译文破坏了控制符/变量占位符或返回了异常提示文本，已丢弃")
                             self.store.set(key, text, result, cfg)
                             task["results"][i] = {
                                 "key": key, "source": text, "text": result, "cached": False

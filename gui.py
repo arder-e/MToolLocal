@@ -1441,11 +1441,13 @@ class App:
         if wrap.get("count"):
             backend.log("已为 %d 处界面文本加 _() 包裹: %s" %
                         (wrap["count"], ", ".join(wrap.get("files", []))))
-        backend.log("已生成 Ren'Py 译文补丁: %s%s%s" % (
+        backend.log("已生成 Ren'Py 译文补丁: %s%s%s%s" % (
             ", ".join(r.get("files", [])),
             " · 游戏内按 %s 切换语言" % cfg.get("lang_toggle_key") if cfg.get("lang_toggle") else "",
             " · 角色名不翻译（跳过 %d 条，保留 _()）" % r.get("names_skipped", 0)
-            if not cfg.get("translate_names") and r.get("names_skipped") else ""))
+            if not cfg.get("translate_names") and r.get("names_skipped") else "",
+            " · 通知提示 %d 条（运行时）" % r.get("notify_count", 0)
+            if r.get("notify_count") else ""))
         if cfg.get("translate_names"):
             names_msg = "照常翻译"
         else:
@@ -1454,12 +1456,13 @@ class App:
         self.progress_meta.config(text="已写入 %s 条译文" % r.get("count", 0))
         self._update_cache_info(force=True)
         msg = (
-            "已写入 %s 条译文（跳过 %s 条控制符校验失败）。\n"
+            "已写入 %s 条译文（跳过 %s 条控制符校验失败；其中通知/提示 %s 条走运行时翻译）。\n"
             "对白字号：%s（偏移 %s）· 对话选择框字号：%s · 角色名：保留游戏原始字号未改动\n"
             "切换语言：%s\n角色名翻译：%s\n"
             "界面文本包裹：%s 处（原脚本已备份）\n文件：\n%s"
         ) % (
-            r.get("count", 0), r.get("skipped", 0),
+            r.get("count", 0), r.get("skipped", 0) + r.get("notify_skipped", 0),
+            r.get("notify_count", 0),
             cfg.get("font_size"), cfg.get("font_size_offset"), cfg.get("choice_font_size"),
             "按 %s 切换中文/原语言" % cfg.get("lang_toggle_key") if cfg.get("lang_toggle") else "未开启",
             names_msg,

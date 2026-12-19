@@ -1,5 +1,8 @@
+import ast
 import glob
+import io
 import os
+import pickletools
 import re
 import shutil
 import time
@@ -20,6 +23,9 @@ SAY_LINE = re.compile(
 UNDERSCORE_STRING = re.compile(r'(?<![\w])_\(\s*(["\'])((?:(?!\1).){2,500})\1\s*\)')
 MENU_LINE = re.compile(r'^\s*(["\'])((?:(?!\1).){1,200})\1\s*:\s*(?:#.*)?$')
 UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:(?!\2).){1,200})\2')
+# 函数调用里的可见提示：renpy.notify("...") / renpy.notify(_("..."))
+NOTIFY_CALL = re.compile(
+    r"""\brenpy\.notify\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1).){1,300})\1""")
 CHARACTER_NAME = re.compile(r'\bCharacter\(\s*(["\'])((?:(?!\1).){1,200})\1')
 # 已被工具/脚本包裹过的角色名 Character(_("Name"), ...)：
 # 若不单独识别，会被 UNDERSCORE_STRING 当成普通 _() 字符串，导致“不翻译角色名”失效。
@@ -50,6 +56,7 @@ KIND_LABEL = {
     "menu": "菜单选项",
     "ui": "界面文本(需包裹)",
     "character": "角色名(需包裹)",
+    "notify": "通知/提示(运行时)",
 }
 
 
@@ -127,15 +134,12 @@ def _find_zlib_stream(data, limit=512):
 
 def _rpyc_unicode_strings(file):
     """
-    从编译态 .rpyc 里直接挖出 UTF-8 字符串，无需运行游戏。
+    从编译态 .rpyc 里安全提取字符串常量，无需运行游戏。
 
-    通用性要点：
-    - 魔数 RENPY RPC2（Ren'Py 7/8），头部后是 zlib 压缩的 pickle。
-    - pickle 协议随 Ren'Py 版本不同（实测 2 和 5 都存在），字符串 opcode 也不同：
-      SHORT_BINUNICODE(0x8c,1字节长度) / BINUNICODE(0x58,4字节) /
-      BINUNICODE8(0x8d,8字节) / BINSTRING(0x54) / SHORT_BINSTRING(0x55)。
-      必须全部识别，否则某些游戏只能挖到个位数字符串。
-    - 不做 AST 反序列化，只做字节级 opcode 扫描，零第三方依赖。
+    Ren'Py 7/8 的 .rpyc 是 RENPY RPC2 头 + zlib 压缩的 pickle。这里不再按字节猜
+    opcode（遇到长度/整数里的 0x8c 会错位，产生截断的代码碎片），而是用标准库
+    pickletools.genops 按 pickle 协议逐条解析 opcode —— 只取值不执行，兼容协议 2~5。
+    提取内容包括对白字符串、Python 块源码（用于发现 renpy.notify("...")）等。
     """
     try:
         data = open(file, "rb").read()
@@ -147,58 +151,25 @@ def _rpyc_unicode_strings(file):
     if raw is None:
         return []
     out = []
-    i = 0
-    n = len(raw)
-
-    def add(buf, enc="utf-8"):
-        # latin1 永远不会解码失败，需主动判断是否为可读文本：
-        # 控制字符（除 \n\r\t）密度高 => 多半是 pickle 字节码碎片，丢弃。
-        if enc == "latin1":
-            bad = sum(1 for b in buf if b < 32 and b not in (9, 10, 13))
-            if bad > max(1, len(buf) * 0.02):
-                return
-        try:
-            out.append(buf.decode(enc))
-        except Exception:
-            pass
-
-    while i < n:
-        op = raw[i]
-        # SHORT_BINUNICODE: 0x8c <1字节长度> <utf8>
-        if op == 0x8C and i + 2 <= n:
-            ln = raw[i + 1]
-            if i + 2 + ln <= n:
-                add(raw[i + 2:i + 2 + ln])
-                i += 2 + ln
+    seen = set()
+    try:
+        for _op, arg, _pos in pickletools.genops(io.BytesIO(raw)):
+            if isinstance(arg, str):
+                text = arg
+            elif isinstance(arg, (bytes, bytearray)):
+                try:
+                    text = bytes(arg).decode("utf-8")
+                except Exception:
+                    continue
+            else:
                 continue
-        # BINUNICODE: 0x58 <4字节小端长度> <utf8>
-        elif op == 0x58 and i + 5 <= n:
-            ln = int.from_bytes(raw[i + 1:i + 5], "little")
-            if 0 < ln < 200000 and i + 5 + ln <= n:
-                add(raw[i + 5:i + 5 + ln])
-                i += 5 + ln
+            if not text or text in seen:
                 continue
-        # BINUNICODE8: 0x8d <8字节小端长度> <utf8>
-        elif op == 0x8D and i + 9 <= n:
-            ln = int.from_bytes(raw[i + 1:i + 9], "little")
-            if 0 < ln < 200000 and i + 9 + ln <= n:
-                add(raw[i + 9:i + 9 + ln])
-                i += 9 + ln
-                continue
-        # SHORT_BINSTRING/BINSTRING (协议 2 字节串)，按 latin1 尝试
-        elif op == 0x55 and i + 2 <= n:  # SHORT_BINSTRING
-            ln = raw[i + 1]
-            if i + 2 + ln <= n:
-                add(raw[i + 2:i + 2 + ln], "latin1")
-                i += 2 + ln
-                continue
-        elif op == 0x54 and i + 5 <= n:  # BINSTRING
-            ln = int.from_bytes(raw[i + 1:i + 5], "little")
-            if 0 < ln < 200000 and i + 5 + ln <= n:
-                add(raw[i + 5:i + 5 + ln], "latin1")
-                i += 5 + ln
-                continue
-        i += 1
+            seen.add(text)
+            out.append(text)
+    except Exception:
+        # pickle 尾部损坏时尽量保留已解析出的字符串
+        pass
     return out
 
 
@@ -206,10 +177,14 @@ def _rpyc_unicode_strings(file):
 _RPYC_CODE_STARTS = re.compile(
     r'^(play |stop |scene |show |hide |with |queue |window |camera |layer |'
     r'transform |screen |label |menu |if |elif |else |while |for |return |jump |call |'
-    r'init |define |default |style |set |python |pass |pause |\$|#)', re.IGNORECASE)
+    r'init |define |default |style |set |python |pass |pause |class |def |import |from |'
+    r'@|\$|#)', re.IGNORECASE)
+_RPYC_CODE_CALL = re.compile(r'^[A-Za-z_][\w\.]*\([^\n]*\)$')  # SetScreenVariable("x", "y")
+_RPYC_ASSIGN = re.compile(r'^[A-Za-z_][\w\.\[\]\'"]*\s*(?:[+\-*/]?=)(?!=)')
 _RPYC_CODE_MARK = re.compile(
     r'(Dissolve\(|Fade\(|SetVariable\(|Function\(|Jump\(|random\.|renpy\.|'
-    r'persistent\.|store\.|config\.| == |screen |/[a-z]+\.webp|\.(png|jpg|ogg|wav|mp3))',
+    r'persistent\.|store\.|config\.| == |screen |/[a-z]+\.webp|\.(png|jpg|jpeg|webp|webm|ogg|wav|mp3|ttf|otf|ttc)|'
+    r'\.[A-Za-z_]\w*\()',
     re.IGNORECASE)
 _RPYC_LABEL = re.compile(r'^[\w\-]+$')  # 纯标识符（标签/变量名），无空格无标点
 _RPYC_NUMBER = re.compile(r'^[\s\d\.,\(\)\-]+$')  # 纯数值 / 坐标元组，如 0.5 / (0.5, 0.5)
@@ -223,17 +198,32 @@ def extract_rpyc(path):
     result = []
     seen = set()
     for file in _rpyc_files(path):
+        if os.path.exists(file[:-1]):
+            continue  # 有同名明文 .rpy，已被 extract() 按行精确扫描，不再从编译态重复推断
         rel = os.path.relpath(file, path)
         for text in _rpyc_unicode_strings(file):
             text = text.replace('\\"', '"').replace("\\'", "'")
             if not _valid_text(text) or not _readable_text(text):
                 continue
-            # 用更严格的规则过滤代码字符串
+            # 用更严格的规则过滤代码字符串 / Python 源码块
             stripped = text.strip()
+            if "\n" in text or "\r" in text:
+                continue  # 对白里的换行是转义的 \n 两个字符，真实换行只出现在代码块中
             if _RPYC_CODE_STARTS.match(stripped) or _RPYC_CODE_MARK.search(stripped):
+                continue
+            if _RPYC_CODE_CALL.match(stripped) or _RPYC_ASSIGN.match(stripped):
+                continue
+            # 源码表达式/字面量（如 ("Video Mode:")、["keymap"]、"0.4.2"、not main_menu）
+            if stripped[0] in '(["\'{':
+                continue
+            if re.match(r'^(?:not|and|or)\b', stripped):
+                continue
+            if re.search(r'\b(?:is|is not)\s+(?:True|False|None)\b', stripped):
                 continue
             if _RPYC_LABEL.match(stripped) or _RPYC_NUMBER.match(stripped):
                 continue
+            if ' ' not in stripped and re.match(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', stripped):
+                continue  # BattleScene.BackgroundImage 之类的属性链
             # 对话通常含空格/标点/变量占位符；单个孤词多为标识符，跳过
             if " " not in text and "[" not in text and not re.search(r"[,.:!?…]", text):
                 continue
@@ -247,6 +237,75 @@ def extract_rpyc(path):
                 "source": "rpyc", "key": "rpyc:%s" % rel
             })
     return result
+
+
+def _unescape_literal(raw):
+    """把脚本里的字符串字面量转成真实文本；失败时退回手工去转义。"""
+    raw = raw or ""
+    for quote in ('"', "'"):
+        try:
+            value = ast.literal_eval(quote + raw + quote)
+            if isinstance(value, str):
+                return value
+        except Exception:
+            pass
+    return raw.replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n")
+
+
+def _notify_from_text(content):
+    """从脚本源码文本里找 renpy.notify("...") 的字面量参数。"""
+    out = []
+    for m in NOTIFY_CALL.finditer(content or ""):
+        text = _unescape_literal(m.group(2))
+        if _valid_text(text):
+            out.append(text)
+    return out
+
+
+def _collect_notify_items(path):
+    """收集 renpy.notify("...") 提示文本（明文脚本 + .rpyc 里的 Python 块）。
+
+    这类字符串不是对白、也不一定被 _() 包裹，写进 strings 块不会生效；
+    在 apply_patch 里会生成运行时映射（mtool_local_notify.rpy）在调用处替换。
+    """
+    items = []
+    seen = set()
+    seen_files = set()
+    # 1) 明文 .rpy
+    for file in _rpy_files(path):
+        seen_files.add(os.path.abspath(file))
+        try:
+            content = open(file, "r", encoding="utf-8-sig", errors="replace").read()
+        except Exception:
+            continue
+        rel = os.path.relpath(file, path)
+        for text in _notify_from_text(content):
+            if text in seen:
+                continue
+            seen.add(text)
+            items.append({
+                "file": rel, "line": 0, "text": text, "kind": "notify",
+                "kind_label": KIND_LABEL["notify"], "needs_wrap": False,
+                "source": "rpy", "key": "notify:%s:%s" % (rel, text[:40])
+            })
+    # 2) .rpyc（只有编译脚本的游戏，如 engine/battle/char_story.rpyc）
+    for file in _rpyc_files(path):
+        if os.path.abspath(file) in seen_files:
+            continue  # 同名 .rpy 已扫描过，避免重复
+        rel = os.path.relpath(file, path)
+        for chunk in _rpyc_unicode_strings(file):
+            if "renpy.notify(" not in chunk:
+                continue
+            for text in _notify_from_text(chunk):
+                if text in seen:
+                    continue
+                seen.add(text)
+                items.append({
+                    "file": rel, "line": 0, "text": text, "kind": "notify",
+                    "kind_label": KIND_LABEL["notify"], "needs_wrap": False,
+                    "source": "rpyc", "key": "notify:%s:%s" % (rel, text[:40])
+                })
+    return items
 
 
 def extract(path, include_rpyc=False):
@@ -344,46 +403,56 @@ def extract(path, include_rpyc=False):
             if item["text"] not in have:
                 have.add(item["text"])
                 result.append(item)
+
+    # renpy.notify("...") 提示文本（含 .rpyc 里的 Python 块；始终收集，运行时翻译）
+    result.extend(_collect_notify_items(path))
     return result
 
 
 def _wrap_ui_strings(path, items):
-    """把裸界面字符串包上 _()，让 strings 块生效。幂等，写前备份。"""
-    by_file = {}
+    """把裸界面字符串包上 _()，让 strings 块生效。幂等，写前备份。
+
+    同一句界面文本可能出现在多个脚本/多处（例如 "Back"）：strings 块的 old 只需一条，
+    但每个使用处都必须包上 _() 才会经过翻译，因此这里对全部脚本里的未包裹字面量统一处理。
+    """
+    texts = []
     for item in items:
         if not isinstance(item, dict) or not item.get("needs_wrap"):
             continue
-        by_file.setdefault(item.get("file", ""), []).append(item.get("text", ""))
+        text = item.get("text", "")
+        if text and text not in texts:
+            texts.append(text)
+    if not texts:
+        return {"files": [], "count": 0}
+
+    candidates = []
+    for text in texts:
+        escaped = text.replace('"', '\\"').replace("'", "\\'")
+        for quote in ('"', "'"):
+            candidates.append((text, quote + escaped + quote))
 
     changed_files = []
     changed_count = 0
-    for rel, texts in by_file.items():
-        full = os.path.join(path, rel.replace("/", os.sep))
-        if not os.path.isfile(full):
-            continue
+    files = _rpy_files(path)
+    for full in files:
         try:
             with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
                 content = f.read()
         except Exception:
             continue
         original = content
-        for text in texts:
-            if not text:
+        for _text, candidate in candidates:
+            if candidate not in content:
                 continue
-            escaped = text.replace('"', '\\"').replace("'", "\\'")
-            for quote in ('"', "'"):
-                candidate = quote + escaped + quote
-                if "_(%s)" % candidate in content:
-                    continue
-                if candidate in content:
-                    content = content.replace(candidate, "_(%s)" % candidate, 1)
-                    changed_count += 1
-                    break
+            # 只包裹尚未被 _() 包裹的字面量，避免出现 _(_("..."))
+            pattern = re.compile(r"(?<!_\()" + re.escape(candidate))
+            content, n = pattern.subn(lambda m: "_(" + m.group(0) + ")", content)
+            changed_count += n
         if content != original:
             shutil.copy2(full, full + ".bak." + str(int(time.time())))
             with open(full, "w", encoding="utf-8") as f:
                 f.write(content)
-            changed_files.append(rel)
+            changed_files.append(os.path.relpath(full, path))
     return {"files": changed_files, "count": changed_count}
 
 
@@ -404,9 +473,39 @@ def has_translatable_text(text):
     return len(re.findall(r"[^\W\d_]", plain, re.UNICODE)) >= 2
 
 
-def validate_translation(source, translated):
-    """拒绝丢失或改动 Ren'Py 控制符/变量的译文。"""
+# 模型/接口把“重试纠错指令”当成正文翻译并返回时的特征短语（源文本本身没有才判定为泄漏）
+_LEAK_PHRASES_EN = (
+    "previous translation", "control token", "control tokens", "reproduce these tokens",
+    "do not change, translate or reorder", "translate the original text again",
+    "do not output anything except the translation",
+)
+_LEAK_PHRASES_ZH = (
+    "先前翻译", "上一次翻译", "控制令牌", "再次翻译原文", "复现它们", "重新排序它们",
+    "不要更改、翻译", "保留了控制符", "破坏控制符", "变量占位符", "本次翻译必须先", "重试指令",
+)
+
+
+def is_prompt_leak(source, translated):
+    """译文是否是把系统/重试提示词本身翻译回来了（LM Studio 小模型常见故障）。"""
     if not translated:
+        return False
+    src = str(source or "")
+    dst = str(translated or "")
+    low_dst = dst.lower()
+    for phrase in _LEAK_PHRASES_EN:
+        if phrase in low_dst and phrase not in src.lower():
+            return True
+    for phrase in _LEAK_PHRASES_ZH:
+        if phrase in dst and phrase not in src:
+            return True
+    return False
+
+
+def validate_translation(source, translated):
+    """拒绝丢失/改动 Ren'Py 控制符/变量的译文，以及把提示词当译文返回的异常结果。"""
+    if not translated:
+        return False
+    if is_prompt_leak(source, translated):
         return False
     return tags_of(source) == tags_of(translated)
 
@@ -649,6 +748,121 @@ def write_fonts_rpy(path, lang="schinese", font_path=None,
     return font_file
 
 
+_NOTIFY_SPEC = re.compile(r'%(?:\([^)]+\))?[sdifrxX]|%%')
+
+
+def _notify_source_regex(src):
+    """把 "All ... by %s!" 这样的格式模板转成匹配实际提示文本的正则（%s -> (.*?)）。"""
+    parts = []
+    last = 0
+    groups = 0
+    for m in _NOTIFY_SPEC.finditer(src):
+        parts.append(re.escape(src[last:m.start()]))
+        if m.group(0) == "%%":
+            parts.append("%")
+        else:
+            parts.append("(.*?)")
+            groups += 1
+        last = m.end()
+    parts.append(re.escape(src[last:]))
+    return "^" + "".join(parts) + "$", groups
+
+
+def write_notify_rpy(path, notify_pairs, lang="schinese"):
+    """生成 game/mtool_local_notify.rpy：在运行时把 renpy.notify(...) 的消息换成译文。
+
+    renpy.notify("...") 的裸字符串不会被 strings 块翻译（没经过 _()），而很多游戏只发布
+    .rpyc、无法在源码里补 _()；这里在初始化后包装 renpy.notify，按原文精确/格式匹配替
+    换。只在当前语言为补丁语言时生效，不影响 F8 切回原语言。
+    """
+    game_dir = os.path.join(path, "game")
+    if not os.path.isdir(game_dir):
+        game_dir = path
+    target = os.path.join(game_dir, "mtool_local_notify.rpy")
+    exact = {}
+    patterns = []
+    for src, dst in notify_pairs:
+        if not src or not dst or src in exact:
+            continue
+        if any(p[2] == src for p in patterns):
+            continue
+        if _NOTIFY_SPEC.search(src):
+            rx, groups = _notify_source_regex(src)
+            if groups and len(_NOTIFY_SPEC.findall(dst)) == groups:
+                patterns.append((rx, dst, src))
+                continue
+        exact[src] = dst
+    if not exact and not patterns:
+        for f in (target, target + "c"):
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
+        return None
+    if os.path.exists(target):
+        shutil.copy2(target, target + ".bak." + str(int(time.time())))
+    lines = [
+        "# Generated by MToolLocal. Runtime translation for renpy.notify(...) messages.",
+        "init 999 python:",
+        "    import re as _mtool_re",
+        "    _MTOOL_NOTIFY_LANG = %r" % lang,
+        "    _MTOOL_NOTIFY_EXACT = {",
+    ]
+    for src, dst in exact.items():
+        lines.append("        %r: %r," % (src, dst))
+    lines += [
+        "    }",
+        "    _MTOOL_NOTIFY_PATTERNS = [",
+    ]
+    for rx, dst, _src in patterns:
+        lines.append("        (_mtool_re.compile(%r, _mtool_re.S), %r)," % (rx, dst))
+    lines += [
+        "    ]",
+        "    def _mtool_notify_fill(template, values):",
+        "        it = iter(values)",
+        "        def repl(_m):",
+        "            try:",
+        "                return str(next(it))",
+        "            except StopIteration:",
+        "                return _m.group(0)",
+        "        return _mtool_re.sub(r'%[sdifrxX]', repl, template).replace('%%', '%')",
+        "    def _mtool_notify_translate(message):",
+        "        if not isinstance(message, str):",
+        "            return message",
+        "        active = (config.language == _MTOOL_NOTIFY_LANG) or (",
+        "            isinstance(config.language, (list, tuple)) and _MTOOL_NOTIFY_LANG in config.language)",
+        "        if not active:",
+        "            return message",
+        "        if message in _MTOOL_NOTIFY_EXACT:",
+        "            return _MTOOL_NOTIFY_EXACT[message]",
+        "        for _rx, _fmt in _MTOOL_NOTIFY_PATTERNS:",
+        "            _m = _rx.match(message)",
+        "            if _m:",
+        "                return _mtool_notify_fill(_fmt, _m.groups())",
+        "        return message",
+        "    if not getattr(renpy, '_mtool_notify_patched', False):",
+        "        _mtool_orig_notify = renpy.notify",
+        "        def _mtool_notify_compat(message=None, *args, **kwargs):",
+        "            try:",
+        "                message = _mtool_notify_translate(message)",
+        "            except Exception:",
+        "                pass",
+        "            return _mtool_orig_notify(message, *args, **kwargs)",
+        "        renpy.notify = _mtool_notify_compat",
+        "        renpy._mtool_notify_patched = True",
+    ]
+    with open(target, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    rpyc = target + "c"
+    if os.path.exists(rpyc):
+        try:
+            os.remove(rpyc)
+        except Exception:
+            pass
+    return target
+
+
 def apply_patch(path, items, lang="schinese", font_path=None,
                 font_size=28, font_size_offset=0, choice_font_size=28,
                 force_language=True, wrap_ui_strings=True,
@@ -689,10 +903,19 @@ def apply_patch(path, items, lang="schinese", font_path=None,
     names_skipped = 0
     emitted = set()  # 兜底：strings 块里同一 old 只能出现一次，否则 Ren'Py 启动报错
     duplicate = 0
+    notify_pairs = []
+    notify_skipped = 0
     for item in items:
         src = item.get("text", "") if isinstance(item, dict) else str(item)
         dst = item.get("translation", "") if isinstance(item, dict) else ""
         if not src or not dst:
+            continue
+        # renpy.notify 提示走运行时映射，不写 strings 块（没经过 _() 不会生效）
+        if isinstance(item, dict) and item.get("kind") == "notify":
+            if validate_translation(src, dst):
+                notify_pairs.append((src, dst))
+            else:
+                notify_skipped += 1
             continue
         # 不翻译角色名：保留 _() 包裹（上面 wrap 步骤照做），但不写 old/new，
         # Ren'Py 找不到对应译文就会回退显示原文。
@@ -734,8 +957,14 @@ def apply_patch(path, items, lang="schinese", font_path=None,
     if font_file:
         written.append(font_file)
 
+    # 4) 通知/提示文本运行时翻译（renpy.notify）
+    notify_file = write_notify_rpy(path, notify_pairs, lang)
+    if notify_file:
+        written.append(notify_file)
+
     return {
-        "ok": True, "files": written, "count": count,
+        "ok": True, "files": written, "count": count + len(notify_pairs),
+        "notify_count": len(notify_pairs), "notify_skipped": notify_skipped,
         "skipped": skipped, "duplicate": duplicate,
         "names_skipped": names_skipped,
         "wrapped": wrap_result

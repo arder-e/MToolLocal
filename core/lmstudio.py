@@ -7,7 +7,7 @@ from . import freemt
 from .config import DEFAULT_PROMPT_TEMPLATE
 from .errors import TranslationCancelled  # noqa: F401  (兼容旧的 from core.lmstudio import TranslationCancelled)
 from .freemt import normalize_provider
-from .renpy_adapter import has_translatable_text, tags_of
+from .renpy_adapter import has_translatable_text, is_prompt_leak, tags_of
 
 
 def build_prompt(src, tgt, glossary, context=None, template=None):
@@ -90,40 +90,47 @@ class LMStudioClient:
 
         glossary = cfg.get("glossary", [])
         url = cfg["lmstudio_url"].rstrip("/") + "/chat/completions"
-        payload = {
-            "model": cfg.get("model") or "local-model",
-            "messages": [
-                {"role": "system",
-                 "content": build_prompt(cfg.get("source_lang", "auto"),
-                                         cfg.get("target_lang", "zh-CN"),
-                                         glossary, context,
-                                         cfg.get("prompt_template"))},
-                {"role": "user", "content": text}
-            ],
-            "temperature": cfg.get("temperature", 0.2),
-            "max_tokens": cfg.get("max_tokens", 512),
-            "stream": False
+        system_msg = {
+            "role": "system",
+            "content": build_prompt(cfg.get("source_lang", "auto"),
+                                    cfg.get("target_lang", "zh-CN"),
+                                    glossary, context,
+                                    cfg.get("prompt_template")),
         }
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         last_error = None
+        last_bad = ""
         for attempt in range(3):
             if cancel is not None and cancel.is_set():
                 raise TranslationCancelled("已停止翻译")
+            messages = [system_msg, {"role": "user", "content": text}]
+            if attempt > 0:
+                # 纠错信息必须放在原始用户文本之后，并附带上一版坏译文：
+                # 早期版本把纠错指令插在原文前面，小模型会直接把纠错指令当正文翻译，
+                # 且译文里恰好带着 [var] 控制符，绕过了校验被写入游戏。
+                tokens = ", ".join(tags_of(text)) or "(none)"
+                messages.append({"role": "assistant",
+                                 "content": last_bad[:1200] if last_bad else ""})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "Your previous translation altered, dropped or invalidly replaced "
+                        "control tokens. Translate the ORIGINAL user text again — do NOT "
+                        "translate this instruction. Reproduce these tokens EXACTLY where "
+                        "they belong: " + tokens + ". Do not translate, change or reorder "
+                        "them. Output ONLY the translation of the original text."
+                    )
+                })
+            payload = {
+                "model": cfg.get("model") or "local-model",
+                "messages": messages,
+                "temperature": cfg.get("temperature", 0.2),
+                "max_tokens": cfg.get("max_tokens", 512),
+                "stream": False
+            }
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
-                current_body = body
-                if attempt > 0:
-                    patched = json.loads(body.decode("utf-8"))
-                    tokens = ", ".join(tags_of(text)) or "(none)"
-                    patched["messages"].insert(1, {
-                        "role": "user",
-                        "content": ("Your previous translation altered or dropped control "
-                                    "tokens. Translate the original text AGAIN and reproduce "
-                                    "these tokens EXACTLY where they belong: " + tokens + ". "
-                                    "Do not change, translate or reorder them.")
-                    })
-                    current_body = json.dumps(patched, ensure_ascii=False).encode("utf-8")
                 req = urllib.request.Request(
-                    url, data=current_body,
+                    url, data=body,
                     headers={"Content-Type": "application/json"},
                     method="POST"
                 )
@@ -133,18 +140,33 @@ class LMStudioClient:
                 if not choices:
                     raise RuntimeError("empty choices from LM Studio")
                 result = str(choices[0].get("message", {}).get("content", "")).strip()
-                if tags_of(result) != tags_of(text):
-                    if attempt < 2:
-                        self.log("译文控制符不一致，重试: %s" % text[:30], "warn")
-                        continue
-                    raise RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
-                return result
             except TranslationCancelled:
                 raise
             except Exception as exc:
                 last_error = exc
                 if attempt == 0:
                     self.log("LM Studio 请求失败，重试一次: %s" % exc, "warn")
+                continue
+
+            if not result:
+                last_bad = ""
+                last_error = RuntimeError("模型返回空译文")
+                continue
+            if is_prompt_leak(text, result):
+                last_bad = result
+                self.log("模型把提示词/纠错指令当成译文返回，已丢弃并重试: %s"
+                         % text[:30].replace("\n", " "), "warn")
+                last_error = RuntimeError("模型返回了提示词/纠错指令本身，已丢弃译文")
+                continue
+            if tags_of(result) != tags_of(text):
+                last_bad = result
+                self.log("译文控制符不一致，重试: %s" % text[:30].replace("\n", " "), "warn")
+                last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
+                continue
+            return result
+        if isinstance(last_error, RuntimeError) and (
+                "已丢弃译文" in str(last_error) or "空译文" in str(last_error)):
+            raise last_error
         raise RuntimeError("LM Studio 翻译失败: %s" % last_error)
 
     def _translate_free(self, text, cfg, provider, cancel=None):

@@ -31,7 +31,24 @@ STRICT RULES:
 3. Game dialogue must read naturally and spoken: concise, matching the speaker's tone. Avoid stiff or bookish wording.
 4. Translate faithfully, including crude, vulgar or adult content. Do NOT censor, soften, omit or moralize. Preserve the original meaning exactly.
 5. Output ONLY the translated text. No explanation, no surrounding quotes, no notes, no markdown, no alternative versions.
+6. Translate ALL visible text, including parenthetical notes or annotations such as "(choice order not essential)" or "(recommended/more content)": translate them into the target language too. Never leave English sentences or parenthetical notes untranslated (proper nouns, brand names and control tokens excepted).
 {{GLOSSARY}}{{CONTEXT}}"""
+
+# v1.0.0/v1.0.1 的默认提示词：老用户配置里保存的是这一版，升级时自动替换为新默认，
+# 但用户自己改过的提示词保持不动。
+LEGACY_PROMPT_TEMPLATES = (
+    """You are a professional game localization translator.
+Translate the user's text from {{SRC_LABEL}} to {{TGT}}.
+
+STRICT RULES:
+1. Preserve every control token byte-for-byte. Never translate, reformat, add or remove them. In Ren'Py, square brackets are variables and curly braces are style tags. These must stay EXACTLY as-is: [player_name], {i}, {color=#eae679}, {/i}, \\n, %s, {size=50}.
+   Tokens can appear mid-sentence (e.g. "Hello, [name]!" -> keep [name] in place).
+2. Keep proper nouns (character names, places, items) consistent throughout. Apply the glossary below verbatim.
+3. Game dialogue must read naturally and spoken: concise, matching the speaker's tone. Avoid stiff or bookish wording.
+4. Translate faithfully, including crude, vulgar or adult content. Do NOT censor, soften, omit or moralize. Preserve the original meaning exactly.
+5. Output ONLY the translated text. No explanation, no surrounding quotes, no notes, no markdown, no alternative versions.
+{{GLOSSARY}}{{CONTEXT}}""",
+)
 
 
 DEFAULT_CONFIG = {
@@ -77,6 +94,9 @@ class Config:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     self.data.update(loaded)
+                if self.data.get("prompt_template") in LEGACY_PROMPT_TEMPLATES:
+                    self.data["prompt_template"] = DEFAULT_PROMPT_TEMPLATE
+                    self.save()
             except Exception:
                 pass
 
