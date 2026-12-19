@@ -148,6 +148,8 @@ class LMStudioClient:
         }
         last_error = None
         last_bad = ""
+        # 最后一次仅因「输入里没有的控制符被模型擅自加进来」而失败的译文（用于最终清洗兜底）
+        extra_tag_bad = ""
         # 发送给模型前先把 [Sigh] / [oc] / {i} 等控制符替换成 <<0>> 形式的编号占位标记，
         # 完成后校验标记齐全再还原。这样模型既不会把 [Sigh] 当英文单词翻译，也不会动结构。
         masked_text, tokens = _mask_tokens(text)
@@ -159,25 +161,27 @@ class LMStudioClient:
                 # 纠错信息必须放在原始用户文本之后，并附带上一版坏译文：
                 # 早期版本把纠错指令插在原文前面，小模型会直接把纠错指令当正文翻译，
                 # 且译文里恰好带着 [var] 控制符，绕过了校验被写入游戏。
-                if tokens:
-                    tokens_hint = ", ".join("<<%d>>" % i for i in range(len(tokens)))
-                    what = "placeholder markers"
-                else:
-                    tokens_hint = ", ".join(tags_of(text)) or "(none)"
-                    what = "control tokens"
                 messages.append({"role": "assistant",
                                  "content": last_bad[:1200] if last_bad else ""})
-                messages.append({
-                    "role": "user",
-                    "content": (
+                if tokens:
+                    tokens_hint = ", ".join("<<%d>>" % i for i in range(len(tokens)))
+                    correction = (
                         "Your previous translation altered, dropped or invalidly replaced "
-                        + what + ". Translate the ORIGINAL user text again — do NOT "
-                        "translate this instruction. Reproduce these " + what + " EXACTLY "
+                        "placeholder markers. Translate the ORIGINAL user text again — do NOT "
+                        "translate this instruction. Reproduce these placeholder markers EXACTLY "
                         "where they belong: " + tokens_hint + ". Do not translate, change, "
-                        "duplicate, reorder or remove them. Output ONLY the translation of "
-                        "the original text."
+                        "duplicate, reorder or remove them, and do not add any other brackets, "
+                        "braces or markers. Output ONLY the translation of the original text."
                     )
-                })
+                else:
+                    correction = (
+                        "Your previous translation added brackets, braces, tags or markers that "
+                        "are NOT in the input text. Translate the ORIGINAL user text again — do "
+                        "NOT translate this instruction. The original text has NO control tokens "
+                        "or placeholders, so do not output any [...], {...}, <<...>> or other "
+                        "markers. Output ONLY the translation of the original text."
+                    )
+                messages.append({"role": "user", "content": correction})
             payload = {
                 "model": cfg.get("model") or "local-model",
                 "messages": messages,
@@ -208,10 +212,12 @@ class LMStudioClient:
 
             if not result:
                 last_bad = ""
+                extra_tag_bad = ""
                 last_error = RuntimeError("模型返回空译文")
                 continue
             if is_prompt_leak(text, result):
                 last_bad = result
+                extra_tag_bad = ""
                 self.log("模型把提示词/纠错指令当成译文返回，已丢弃并重试: %s"
                          % text[:30].replace("\n", " "), "warn")
                 last_error = RuntimeError("模型返回了提示词/纠错指令本身，已丢弃译文")
@@ -220,6 +226,7 @@ class LMStudioClient:
                 final = _unmask_tokens(result, tokens)
                 if final is None or tags_of(final) != tags_of(text):
                     last_bad = result
+                    extra_tag_bad = ""
                     self.log("译文占位标记不完整，重试: %s"
                              % text[:30].replace("\n", " "), "warn")
                     last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
@@ -227,10 +234,20 @@ class LMStudioClient:
                 return final
             if tags_of(result) != tags_of(text):
                 last_bad = result
-                self.log("译文控制符不一致，重试: %s" % text[:30].replace("\n", " "), "warn")
+                extra_tag_bad = result
+                self.log("译文出现输入中没有的控制符，重试: %s"
+                         % text[:30].replace("\n", " "), "warn")
                 last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
                 continue
             return result
+        # 原文本身没有任何控制符，模型却硬塞进 [age] / {i} 之类不存在的标记：
+        # 重试后仍如此则直接移除这些多出来的标记（原文无控制符，移除不会丢信息），避免整条失败。
+        if not tokens and extra_tag_bad:
+            cleaned = TOKEN.sub("", extra_tag_bad).strip()
+            if cleaned and validate_translation(text, cleaned) and not is_prompt_leak(text, cleaned):
+                self.log("模型在译文中添加了输入里没有的控制符，已移除: %s"
+                         % text[:40].replace("\n", " "), "warn")
+                return cleaned
         # 整句重试 3 次仍失败：把控制符/变量原样留在原位，只把中间的普通文本逐段送翻再拼回。
         # 典型场景：[Sigh] / [i] 等占位符被小模型删掉或翻译，整句校验永远不通过，对白一直不翻。
         if tags_of(text) and has_translatable_text(text):

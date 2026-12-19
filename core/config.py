@@ -25,6 +25,21 @@ DEFAULT_PROMPT_TEMPLATE = """You are a professional game localization translator
 Translate the user's text from {{SRC_LABEL}} to {{TGT}}.
 
 STRICT RULES:
+1. Preserve every control token and placeholder exactly as it appears in the input. Placeholders like <<0>>, <<1>> must be copied unchanged, in the same place. Square-bracket [x] and curly-brace {x} tokens may also appear: copy them exactly as they are. Never translate, reformat, add, remove or replace any token. Do NOT add any brackets, braces, tags or markers that are not already in the input text.
+2. Keep proper nouns (character names, places, items) consistent throughout. Apply the glossary below verbatim.
+3. Game dialogue must read naturally and spoken: concise, matching the speaker's tone. Avoid stiff or bookish wording.
+4. Translate faithfully, including crude, vulgar or adult content. Do NOT censor, soften, omit or moralize. Preserve the original meaning exactly.
+5. Output ONLY the translated text. No explanation, no surrounding quotes, no notes, no markdown, no alternative versions.
+6. Translate ALL visible text, including parenthetical notes or annotations such as "(choice order not essential)" or "(recommended/more content)": translate them into the target language too. Never leave English sentences or parenthetical notes untranslated (proper nouns, brand names and control tokens excepted).
+{{GLOSSARY}}{{CONTEXT}}"""
+
+# 旧版默认提示词：老用户配置里保存的是这些版本时自动替换为新默认，但用户自己改过的提示词保持不动。
+# v1.0.2–v1.0.5 的默认提示词（规则 1 里列了大量 {i}/{color}/{size} 示例，小模型容易照抄这些示例标签
+# 把占位符 <<0>> 改写成 {i}/{color=#eae679} 之类，所以去掉了这些具体标签示例）。
+_LEGACY_PROMPT_V102 = """You are a professional game localization translator.
+Translate the user's text from {{SRC_LABEL}} to {{TGT}}.
+
+STRICT RULES:
 1. Preserve every control token byte-for-byte. Never translate, reformat, add or remove them. In Ren'Py, square brackets are variables and curly braces are style tags. These must stay EXACTLY as-is: [player_name], {i}, {color=#eae679}, {/i}, \\n, %s, {size=50}.
    Tokens can appear mid-sentence (e.g. "Hello, [name]!" -> keep [name] in place).
 2. Keep proper nouns (character names, places, items) consistent throughout. Apply the glossary below verbatim.
@@ -34,9 +49,9 @@ STRICT RULES:
 6. Translate ALL visible text, including parenthetical notes or annotations such as "(choice order not essential)" or "(recommended/more content)": translate them into the target language too. Never leave English sentences or parenthetical notes untranslated (proper nouns, brand names and control tokens excepted).
 {{GLOSSARY}}{{CONTEXT}}"""
 
-# v1.0.0/v1.0.1 的默认提示词：老用户配置里保存的是这一版，升级时自动替换为新默认，
-# 但用户自己改过的提示词保持不动。
 LEGACY_PROMPT_TEMPLATES = (
+    _LEGACY_PROMPT_V102,
+    # v1.0.0/v1.0.1 的默认提示词
     """You are a professional game localization translator.
 Translate the user's text from {{SRC_LABEL}} to {{TGT}}.
 
