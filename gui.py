@@ -393,6 +393,7 @@ class App:
         self.var_toggle_key = tk.StringVar()
         self.var_translate_names = tk.BooleanVar()
         self.var_include_rpyc = tk.BooleanVar(value=False)
+        self.var_only_untranslated = tk.BooleanVar(value=False)
         self.var_tl_lang = tk.StringVar(value="schinese")
         self.var_gloss_src = tk.StringVar()
         self.var_gloss_dst = tk.StringVar()
@@ -547,6 +548,10 @@ class App:
         self.count_label.pack(side="left")
         ttk.Button(head, text="全不选", command=lambda: self._set_all(False)).pack(side="right")
         ttk.Button(head, text="全选", command=lambda: self._set_all(True)).pack(side="right", padx=(0, 6))
+        self.untranslated_chk = CheckBox(
+            head, "未翻译", self.var_only_untranslated, bg=PANEL,
+            font=self.f_small, command=self._on_untranslated_toggle)
+        self.untranslated_chk.pack(side="right", padx=(0, 10))
 
         twrap = tk.Frame(card, bg=PANEL)
         twrap.pack(fill="both", expand=True, padx=8)
@@ -576,6 +581,7 @@ class App:
         self.tree.bind("<Double-1>", self._on_tree_dblclick)
         self.tree.bind("<F2>", self._on_tree_f2)
         self._hint(card, "点击「选择」列切换勾选；双击译文单元格（或选中行按 F2）即可直接编辑译文。"
+                         "勾选「未翻译」会自动只选中尚无译文的条目，方便补翻漏翻内容。"
                          "「角色名(不翻译)」行置灰、不参与翻译与写入。", pady=(4, 8))
         return tab
 
@@ -1097,6 +1103,45 @@ class App:
             return (it.get("kind_label") or "角色名") if allow_names else "角色名(不翻译)"
         return it.get("kind_label") or it.get("kind") or "其他"
 
+    @staticmethod
+    def _is_untranslated(it):
+        return not str(it.get("translation") or "").strip()
+
+    def _row_should_pick(self, it):
+        if it.get("kind") == "character" and not self.var_translate_names.get():
+            return False
+        if self.var_only_untranslated.get():
+            return self._is_untranslated(it)
+        return True
+
+    def _apply_pick_rule(self):
+        """按当前「未翻译」勾选状态重算每行勾选，并同步到表格与计数。"""
+        if not self.items:
+            self._refresh_count()
+            return 0
+        self.picked = [self._row_should_pick(it) for it in self.items]
+        for i, val in enumerate(self.picked):
+            iid = str(i)
+            if self.tree.exists(iid):
+                self.tree.set(iid, "pick", "☑" if val else "☐")
+        self._refresh_count()
+        return sum(1 for p in self.picked if p)
+
+    def _on_untranslated_toggle(self):
+        checked = bool(self.var_only_untranslated.get())
+        if not self.items:
+            self._refresh_count()
+            return
+        if self._edit_entry is not None:
+            self._finish_edit(self._edit_entry)
+        picked = self._apply_pick_rule()
+        if checked:
+            msg = "已勾选「未翻译」：自动选中 %d 条尚无译文的文本" % picked
+        else:
+            msg = "已取消「未翻译」：恢复全选（已选 %d 条）" % picked
+        self.progress_meta.config(text=msg)
+        backend.log(msg)
+
     def _on_names_toggle(self):
         allow = bool(self.var_translate_names.get())
         if not allow:
@@ -1124,6 +1169,8 @@ class App:
         if self._edit_entry is not None:
             self._finish_edit(self._edit_entry)
         tree.delete(*tree.get_children())
+        if self.var_only_untranslated.get():
+            self.picked = [self._row_should_pick(it) for it in self.items]
         allow = bool(self.var_translate_names.get())
         for i, it in enumerate(self.items):
             skip = it.get("kind") == "character" and not allow
@@ -1155,6 +1202,8 @@ class App:
     def _set_all(self, value):
         if not self.items:
             return
+        if self.var_only_untranslated.get():
+            self.var_only_untranslated.set(False)
         allow = bool(self.var_translate_names.get())
         for i, it in enumerate(self.items):
             if it.get("kind") == "character" and not allow:
@@ -1175,6 +1224,9 @@ class App:
         it = self.items[idx]
         if it.get("kind") == "character" and not self.var_translate_names.get():
             return "break"
+        if self.var_only_untranslated.get():
+            # 手动改勾选后退出「未翻译」模式，避免勾选状态与实际选择不一致
+            self.var_only_untranslated.set(False)
         self.picked[idx] = not self.picked[idx]
         self.tree.set(row, "pick", "☑" if self.picked[idx] else "☐")
         self._refresh_count()
@@ -1252,6 +1304,8 @@ class App:
             iid = str(idx)
             if self.tree.exists(iid):
                 self.tree.set(iid, "dst", self._cell(value))
+            if self.var_only_untranslated.get():
+                self._apply_pick_rule()
 
     def _do_extract(self):
         cfg = self._sync_config()
@@ -1295,8 +1349,7 @@ class App:
                                             or existing.get(it.get("text", ""), "") or ""))
                       for it in items]
         filled = sum(1 for it in self.items if it.get("translation"))
-        allow = bool(self.var_translate_names.get())
-        self.picked = [not (it.get("kind") == "character" and not allow) for it in self.items]
+        self.picked = [self._row_should_pick(it) for it in self.items]
         self.render_table()
         self.progress_label.config(text="已扫描")
         if filled:
@@ -1396,6 +1449,9 @@ class App:
                 if isinstance(res, dict) and res.get("text"):
                     self.items[idx]["translation"] = res["text"]
             self._update_rows(indices)
+            if self.var_only_untranslated.get():
+                # 翻译完成后仍停留在「未翻译」模式：已译的取消勾选，失败/未译的保持勾选
+                self._apply_pick_rule()
             self._finish_batch(p)
 
     def _do_apply(self):
