@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +39,46 @@ def build_prompt(src, tgt, glossary, context=None, template=None):
                 .replace("{{GLOSSARY}}", glossary_block)
                 .replace("{{CONTEXT}}", context_block))
     return tpl + glossary_block + context_block
+
+
+_PLACEHOLDER_RE = re.compile(r"<<(\d+)>>")
+
+
+def _mask_tokens(text):
+    """把控制符替换成中性占位标记 <<0>> <<1>> …，返回 (替换后文本, 原始控制符列表)。
+
+    小模型常把 [Sigh] / [oc] 这类像英文单词的方括号控制符当正文翻译或直接删掉，
+    换成不带语义的编号标记后绝大多数模型都会原样保留。
+    """
+    tokens = []
+    out = []
+    last = 0
+    for m in TOKEN.finditer(text):
+        out.append(text[last:m.start()])
+        tokens.append(m.group(0))
+        out.append("<<%d>>" % (len(tokens) - 1))
+        last = m.end()
+    out.append(text[last:])
+    return "".join(out), tokens
+
+
+def _unmask_tokens(text, tokens):
+    """把 <<n>> 还原成原始控制符。若标记缺失、重复、越界或残留未知标记，返回 None。"""
+    used = [False] * len(tokens)
+    bad = []
+
+    def rep(m):
+        idx = int(m.group(1))
+        if idx >= len(tokens) or used[idx]:
+            bad.append(m.group(0))
+            return m.group(0)
+        used[idx] = True
+        return tokens[idx]
+
+    out = _PLACEHOLDER_RE.sub(rep, text)
+    if bad or not all(used) or _PLACEHOLDER_RE.search(out):
+        return None
+    return out
 
 
 class LMStudioClient:
@@ -107,25 +148,34 @@ class LMStudioClient:
         }
         last_error = None
         last_bad = ""
+        # 发送给模型前先把 [Sigh] / [oc] / {i} 等控制符替换成 <<0>> 形式的编号占位标记，
+        # 完成后校验标记齐全再还原。这样模型既不会把 [Sigh] 当英文单词翻译，也不会动结构。
+        masked_text, tokens = _mask_tokens(text)
         for attempt in range(3):
             if cancel is not None and cancel.is_set():
                 raise TranslationCancelled("已停止翻译")
-            messages = [system_msg, {"role": "user", "content": text}]
+            messages = [system_msg, {"role": "user", "content": masked_text if tokens else text}]
             if attempt > 0:
                 # 纠错信息必须放在原始用户文本之后，并附带上一版坏译文：
                 # 早期版本把纠错指令插在原文前面，小模型会直接把纠错指令当正文翻译，
                 # 且译文里恰好带着 [var] 控制符，绕过了校验被写入游戏。
-                tokens = ", ".join(tags_of(text)) or "(none)"
+                if tokens:
+                    tokens_hint = ", ".join("<<%d>>" % i for i in range(len(tokens)))
+                    what = "placeholder markers"
+                else:
+                    tokens_hint = ", ".join(tags_of(text)) or "(none)"
+                    what = "control tokens"
                 messages.append({"role": "assistant",
                                  "content": last_bad[:1200] if last_bad else ""})
                 messages.append({
                     "role": "user",
                     "content": (
                         "Your previous translation altered, dropped or invalidly replaced "
-                        "control tokens. Translate the ORIGINAL user text again — do NOT "
-                        "translate this instruction. Reproduce these tokens EXACTLY where "
-                        "they belong: " + tokens + ". Do not translate, change or reorder "
-                        "them. Output ONLY the translation of the original text."
+                        + what + ". Translate the ORIGINAL user text again — do NOT "
+                        "translate this instruction. Reproduce these " + what + " EXACTLY "
+                        "where they belong: " + tokens_hint + ". Do not translate, change, "
+                        "duplicate, reorder or remove them. Output ONLY the translation of "
+                        "the original text."
                     )
                 })
             payload = {
@@ -166,6 +216,15 @@ class LMStudioClient:
                          % text[:30].replace("\n", " "), "warn")
                 last_error = RuntimeError("模型返回了提示词/纠错指令本身，已丢弃译文")
                 continue
+            if tokens:
+                final = _unmask_tokens(result, tokens)
+                if final is None or tags_of(final) != tags_of(text):
+                    last_bad = result
+                    self.log("译文占位标记不完整，重试: %s"
+                             % text[:30].replace("\n", " "), "warn")
+                    last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
+                    continue
+                return final
             if tags_of(result) != tags_of(text):
                 last_bad = result
                 self.log("译文控制符不一致，重试: %s" % text[:30].replace("\n", " "), "warn")
