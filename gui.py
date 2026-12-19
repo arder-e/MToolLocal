@@ -190,6 +190,7 @@ class App:
         self._logs_seq = -1
         self._unity_sig = None
         self._cache_total = 0
+        self._cache_name = ""
         self._tick_n = 0
         self._closed = False
         self.httpd = None
@@ -1055,6 +1056,7 @@ class App:
 
         def work():
             try:
+                backend.use_game_cache(path)
                 if engine == "renpy":
                     r = renpy_detect(path)
                 else:
@@ -1323,7 +1325,9 @@ class App:
 
         def work():
             try:
+                backend.use_game_cache(path)
                 items = renpy_extract_fn(path, include_rpyc=include_rpyc)
+                backend.migrate_legacy_cache([it.get("text", "") for it in items])
                 lang = self.var_tl_lang.get().strip() or "schinese"
                 existing = renpy_existing_fn(path, lang)
                 err = None
@@ -1399,6 +1403,7 @@ class App:
         payload = [{"text": self.items[i].get("text", ""), "kind": self.items[i].get("kind", "")}
                    for i in picked_idx]
         try:
+            backend.use_game_cache(self.var_game_path.get().strip().strip('"'))
             res = backend.translator.start_batch(payload)
         except Exception as exc:
             messagebox.showerror("启动翻译失败", str(exc), parent=self.root)
@@ -1635,9 +1640,9 @@ class App:
         old = backend.config.get().get("prompt_template", "")
         backend.config.update({"prompt_template": template})
         if template != old:
-            backend.store.clear()
-            backend.log("提示词已修改，译文缓存已清空", "warn")
-            self.var_prompt_msg.set("已保存，下次翻译即生效；旧译文缓存已清空。")
+            backend.clear_all_caches()
+            backend.log("提示词已修改，全部游戏的译文缓存已清空", "warn")
+            self.var_prompt_msg.set("已保存，下次翻译即生效；全部游戏的旧译文缓存已清空。")
         else:
             self.var_prompt_msg.set("已保存（内容未变化）。")
         self._update_cache_info(force=True)
@@ -1647,10 +1652,10 @@ class App:
                                    parent=self.root):
             return
         backend.config.update({"prompt_template": DEFAULT_PROMPT_TEMPLATE})
-        backend.store.clear()
-        backend.log("提示词已恢复默认，译文缓存已清空", "warn")
+        backend.clear_all_caches()
+        backend.log("提示词已恢复默认，全部游戏的译文缓存已清空", "warn")
         self._load_prompt()
-        self.var_prompt_msg.set("已恢复默认提示词，旧译文缓存已清空。")
+        self.var_prompt_msg.set("已恢复默认提示词，全部游戏的旧译文缓存已清空。")
         self._update_cache_info(force=True)
 
     # ================= 日志 / 缓存 =================
@@ -1673,21 +1678,27 @@ class App:
 
     def _update_cache_info(self, force=False):
         try:
-            total = backend.store.stats().get("total", 0)
+            st = backend.store.stats()
+            total = st.get("total", 0)
+            name = st.get("name", "") or ""
         except Exception:
             total = self._cache_total
+            name = getattr(self, "_cache_name", "")
         self._cache_total = total
+        self._cache_name = name
         try:
-            self.cache_label.config(text="缓存条目: %d" % total)
+            self.cache_label.config(text="缓存条目: %d（当前游戏: %s）" % (total, name or "默认"))
         except Exception:
             pass
 
     def _do_clear_cache(self):
-        if not messagebox.askyesno("清空译文缓存", "确定清空全部译文缓存？之后翻译会重新请求模型。",
+        cur = getattr(backend.store, "name", "") or "默认"
+        if not messagebox.askyesno("清空译文缓存",
+                                   "确定清空当前游戏「%s」的译文缓存？其它游戏的缓存不受影响；之后翻译会重新请求模型。" % cur,
                                    parent=self.root):
             return
         backend.store.clear()
-        backend.log("译文缓存已清空", "warn")
+        backend.log("已清空当前游戏缓存「%s」" % cur, "warn")
         self._update_cache_info(force=True)
 
     # ================= 页眉状态 / Unity =================
@@ -1698,7 +1709,7 @@ class App:
                 p.get("done", 0), p.get("total", 0), self._cache_total)
             dot = ACCENT
         else:
-            text = "就绪 · 缓存 %s 条" % self._cache_total
+            text = "就绪 · 缓存 %s 条（%s）" % (self._cache_total, self._cache_name or "默认")
             dot = GREEN
         self.dot_label.config(fg=dot)
         self.status_label.config(text=text)
@@ -1767,6 +1778,7 @@ class App:
             return
         try:
             self._sync_config()
+            backend.use_game_cache(self.var_game_path.get().strip().strip('"'))
             res = backend.translator.submit(text)
         except Exception as exc:
             messagebox.showerror("提交失败", str(exc), parent=self.root)

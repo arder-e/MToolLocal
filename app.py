@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -70,6 +71,105 @@ config = Config(CONFIG_PATH)
 store = Store(DB_PATH)
 translator = Translator(config, store, log)
 log("MToolLocal 后端已初始化")
+
+
+# ---------- 译文缓存：按游戏名分文件保存 ----------
+# 每个游戏一个独立的 SQLite 文件：data/cache/<游戏名>.db；
+# 未指定游戏路径 / 路径无法取名时仍用 data/translations.db（旧版全局缓存，同时作为首次迁移来源）。
+CACHE_DIR = os.path.join(DATA_DIR, "cache")
+_INVALID_FS_CHARS = '<>:"/\\|?*'
+_WIN_RESERVED = ({"CON", "PRN", "AUX", "NUL"}
+                 | {"COM%d" % i for i in range(1, 10)}
+                 | {"LPT%d" % i for i in range(1, 10)})
+
+
+def game_cache_name(game_path):
+    """由游戏根目录路径得到缓存名（默认取目录名，清洗成合法文件名）。取不到则返回空串。"""
+    raw = str(game_path or "").strip().strip('"').strip("'").strip()
+    if not raw:
+        return ""
+    p = os.path.normpath(raw)
+    name = os.path.basename(p)
+    # 用户选的是游戏根目录下的 game 子目录时，用上一级目录名（若 p 自己还有 game 子目录则不替换）
+    if name.lower() == "game" and not os.path.isdir(os.path.join(p, "game")):
+        parent_dir = os.path.dirname(p)
+        parent = os.path.basename(parent_dir)
+        if parent and parent_dir != os.path.dirname(parent_dir):
+            name = parent
+    name = "".join("_" if (c in _INVALID_FS_CHARS or ord(c) < 32) else c for c in name)
+    name = name.strip(" .")
+    if len(name) > 60:
+        name = name[:60].rstrip(" .")
+    if not name:
+        return ""
+    if name.upper() in _WIN_RESERVED:
+        name += "_"
+    return name
+
+
+def cache_path_for(game_path):
+    name = game_cache_name(game_path)
+    if not name:
+        return DB_PATH, ""
+    return os.path.join(CACHE_DIR, name + ".db"), name
+
+
+def use_game_cache(game_path):
+    """按游戏名切换译文缓存文件；批量翻译进行中不切换（避免把译文写进别的游戏的库）。
+
+    返回当前缓存对应的游戏名（默认库返回空串）。
+    """
+    target, name = cache_path_for(game_path)
+    if translator.active_batch_summary() is not None:
+        return store.name
+    changed = store.switch(target, name)
+    if changed:
+        log("已切换译文缓存: %s（当前 %d 条）" % (
+            os.path.basename(target), store.stats().get("total", 0)))
+    return store.name
+
+
+def migrate_legacy_cache(texts):
+    """首次给某个游戏建独立缓存时，把旧版全局 translations.db 里与该游戏文本匹配的条目迁入。
+
+    每个库只迁一次（meta.legacy_migrated），清空缓存后不会再次从旧库拉回。
+    """
+    if os.path.abspath(store.path) == os.path.abspath(DB_PATH):
+        return 0
+    if not os.path.isfile(DB_PATH):
+        return 0
+    try:
+        if store.get_meta("legacy_migrated"):
+            return 0
+        cfg = config.get()
+        glossary = cfg.get("glossary", [])
+        keys = [store.make_key(t, cfg, glossary) for t in dict.fromkeys(texts) if t]
+        added = store.import_keys(DB_PATH, keys)
+        store.set_meta("legacy_migrated", "1")
+    except Exception as exc:
+        log("迁移旧版译文缓存失败: %s" % exc, "warn")
+        return 0
+    if added:
+        log("已为「%s」建立独立缓存并迁入 %d 条旧版匹配译文" % (
+            store.name or os.path.basename(store.path), added))
+    return added
+
+
+def clear_all_caches():
+    """清空所有游戏的译文缓存（当前库 + cache 目录下其它游戏库 + 旧版全局库）。"""
+    paths = {os.path.abspath(DB_PATH)}
+    try:
+        store.clear()
+    except Exception:
+        pass
+    if os.path.isdir(CACHE_DIR):
+        for fn in os.listdir(CACHE_DIR):
+            if fn.lower().endswith(".db"):
+                paths.add(os.path.abspath(os.path.join(CACHE_DIR, fn)))
+    store.clear_all(paths)
+
+
+use_game_cache(config.get().get("game_path", ""))
 
 
 def read_json(handler):
@@ -191,7 +291,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(translator.client.models())
             if path == "/api/cache/clear":
                 store.clear()
-                log("译文缓存已清空", "warn")
+                log("已清空当前游戏缓存「%s」" % (store.name or os.path.basename(store.path)), "warn")
+                return self.send_json({"ok": True})
+
+            if path == "/api/cache/clear_all":
+                clear_all_caches()
+                log("已清空全部游戏的译文缓存", "warn")
                 return self.send_json({"ok": True})
 
             if path == "/api/glossary/add":
@@ -213,6 +318,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/translate":
                 text = str(body.get("text", ""))
+                use_game_cache(body.get("path") or config.get().get("game_path", ""))
                 result = translator.submit(text, body.get("context"))
                 return self.send_json({"ok": True, **result})
             if path == "/api/prompt/save":
@@ -222,13 +328,13 @@ class Handler(BaseHTTPRequestHandler):
                 old = config.get().get("prompt_template", "")
                 cfg = config.update({"prompt_template": template})
                 if template != old:
-                    store.clear()
-                    log("提示词已修改，译文缓存已清空", "warn")
+                    clear_all_caches()
+                    log("提示词已修改，全部游戏的译文缓存已清空", "warn")
                 return self.send_json({"ok": True, "template": cfg.get("prompt_template")})
             if path == "/api/prompt/reset":
                 cfg = config.update({"prompt_template": DEFAULT_PROMPT_TEMPLATE})
-                store.clear()
-                log("提示词已恢复默认，译文缓存已清空", "warn")
+                clear_all_caches()
+                log("提示词已恢复默认，全部游戏的译文缓存已清空", "warn")
                 return self.send_json({"ok": True, "template": cfg.get("prompt_template")})
             if path == "/api/renpy/translate/stop":
                 return self.send_json(translator.stop_batch(body.get("task_id")))
@@ -243,6 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not translate_names:
                         items = [it for it in items if not (
                             isinstance(it, dict) and it.get("kind") == "character")]
+                use_game_cache(body.get("path") or config.get().get("game_path", ""))
                 if path == "/api/renpy/translate/batch" and body.get("async"):
                     return self.send_json({"ok": True, **translator.start_batch(
                         items, body.get("context"))})
@@ -251,6 +358,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/game/scan":
                 game_path = str(body.get("path", "")).strip().strip('"')
+                use_game_cache(game_path)
                 engine = str(body.get("engine", "renpy"))
                 if engine == "renpy":
                     return self.send_json(renpy_detect(game_path))
@@ -268,7 +376,9 @@ class Handler(BaseHTTPRequestHandler):
                 include_rpyc = bool(body.get("include_rpyc", False))
                 translate_names = body.get(
                     "translate_names", config.get().get("translate_names", True))
+                use_game_cache(game_path)
                 items = renpy_extract(game_path, include_rpyc=include_rpyc)
+                migrate_legacy_cache([it.get("text", "") for it in items])
                 # 已写进补丁的译文回显到表格，重扫后不会丢失显示
                 try:
                     lang_ex = str(body.get("lang") or config.get().get("target_lang") or "schinese")
@@ -288,6 +398,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "translate_names": bool(translate_names)})
             if path == "/api/renpy/apply":
                 game_path = str(body.get("path", "")).strip().strip('"')
+                use_game_cache(game_path)
                 lang = str(body.get("lang") or "schinese")
                 cfg = config.get()
                 lang_toggle = body.get("lang_toggle", cfg.get("lang_toggle", False))
@@ -327,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = str(body.get("text", ""))
                 if not text.strip():
                     return self.send_json({"ok": True, "key": "", "status": "skipped", "text": ""})
+                use_game_cache(config.get().get("game_path", ""))
                 result = translator.submit(text, body.get("context"))
                 return self.send_json({"ok": True, **result})
 

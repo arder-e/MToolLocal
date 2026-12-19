@@ -110,9 +110,10 @@ function renderGlossary(items) {
 async function refreshStatus() {
   try {
     const r = await api("/api/status");
-    setStatus("服务正常 · 缓存 " + r.cache.total + " 条 · 排队 " + r.pending, "on");
+    const cacheName = (r.cache && r.cache.name) ? "（" + r.cache.name + "）" : "（默认）";
+    setStatus("服务正常 · 缓存 " + r.cache.total + " 条" + cacheName + " · 排队 " + r.pending, "on");
     renderLogs(r.logs || []);
-    $("cacheStat").textContent = "缓存条目: " + r.cache.total;
+    $("cacheStat").textContent = "缓存条目: " + r.cache.total + " · 当前游戏: " + ((r.cache && r.cache.name) || "默认");
     $("unityPending").textContent = "待翻译: " + r.pending;
   } catch (e) {
     setStatus("服务不可用", "off");
@@ -263,6 +264,7 @@ $("translateBtn").onclick = async () => {
     const r = await api("/api/renpy/translate/batch", {
       items: picked.map(p => ({ text: p.text, kind: p.kind })),
       translate_names: allowNames,
+      path: readConfig().game_path,
       async: true
     });
     if (!r.ok) throw new Error(r.error || "启动失败");
@@ -353,7 +355,7 @@ $("resetPrompt").onclick = async () => {
 };
 
 $("clearCache").onclick = async () => {
-  if (!confirm("确定清空全部译文缓存？")) return;
+  if (!confirm("确定清空当前游戏的译文缓存？（其它游戏的缓存不受影响）")) return;
   await api("/api/cache/clear", {});
   refreshStatus();
 };
