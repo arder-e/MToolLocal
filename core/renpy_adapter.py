@@ -409,49 +409,79 @@ def extract(path, include_rpyc=False):
     return result
 
 
+# 界面语句：text / textbutton / label / button / tooltip 后的第一个字面量
+_WRAP_UI_STMT = re.compile(
+    r'^(\s*(?:text|textbutton|label|button|tooltip)\s+)(["\'])((?:(?!\2).){1,200})\2')
+# 角色定义：Character("Name", ...)
+_WRAP_CHAR_DEF = re.compile(
+    r'(\bCharacter\(\s*)(["\'])((?:(?!\2).){1,200})\2')
+_WRAP_SKIP_STMT = re.compile(
+    r'^\s*(?:\$|python\b|init\s+python\b|def\b|class\b)')
+
+
 def _wrap_ui_strings(path, items):
     """把裸界面字符串包上 _()，让 strings 块生效。幂等，写前备份。
 
-    同一句界面文本可能出现在多个脚本/多处（例如 "Back"）：strings 块的 old 只需一条，
-    但每个使用处都必须包上 _() 才会经过翻译，因此这里对全部脚本里的未包裹字面量统一处理。
+    只包裹明确安全的语法位置，绝不全局替换字面量：
+    - 界面语句行首：text "..." / textbutton "..." / label "..." / button "..." / tooltip "..."；
+    - 角色定义 Character("Name", ...) 的第一个参数。
+    菜单选项（"India":）、$ 赋值/函数调用（repadd("India", ...)）、列表/字典里的数据字符串、
+    对白都不能包 _()——菜单项包了会报 expected menuitem，数据值包了会被翻译后污染逻辑。
     """
-    texts = []
+    texts = set()
     for item in items:
         if not isinstance(item, dict) or not item.get("needs_wrap"):
             continue
         text = item.get("text", "")
-        if text and text not in texts:
-            texts.append(text)
+        if text:
+            texts.add(text)
     if not texts:
         return {"files": [], "count": 0}
-
-    candidates = []
-    for text in texts:
-        escaped = text.replace('"', '\\"').replace("'", "\\'")
-        for quote in ('"', "'"):
-            candidates.append((text, quote + escaped + quote))
 
     changed_files = []
     changed_count = 0
     files = _rpy_files(path)
     for full in files:
         try:
-            with open(full, "r", encoding="utf-8-sig", errors="replace") as f:
-                content = f.read()
+            with open(full, "rb") as f:
+                raw_bytes = f.read()
+            has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+            lines = raw_bytes.decode("utf-8-sig", "replace").splitlines(True)
         except Exception:
             continue
-        original = content
-        for _text, candidate in candidates:
-            if candidate not in content:
+        original = list(lines)
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if (not stripped or stripped.startswith("#")
+                    or _WRAP_SKIP_STMT.match(line)):
                 continue
-            # 只包裹尚未被 _() 包裹的字面量，避免出现 _(_("..."))
-            pattern = re.compile(r"(?<!_\()" + re.escape(candidate))
-            content, n = pattern.subn(lambda m: "_(" + m.group(0) + ")", content)
-            changed_count += n
-        if content != original:
+            if MENU_LINE.match(line):
+                continue  # 菜单选项必须是裸字符串字面量
+
+            def repl(m, is_char=False):
+                nonlocal changed_count
+                raw = m.group(3)
+                text = raw.replace('\\"', '"').replace("\\'", "'")
+                if text not in texts:
+                    return m.group(0)
+                if is_char and ("[" in text or "{" in text):
+                    return m.group(0)  # 动态角色名（[persistent.y] 等）不包裹
+                body = m.group(2) + raw + m.group(2)
+                if is_char:
+                    changed_count += 1
+                    return m.group(1) + "_(" + body + ")"
+                # 界面语句：不能把整行后面的内容吞掉，只替换关键字+字面量这一段
+                changed_count += 1
+                return m.group(1) + "_(" + body + ")"
+
+            line = _WRAP_UI_STMT.sub(lambda m: repl(m, False), line, count=1)
+            line = _WRAP_CHAR_DEF.sub(lambda m: repl(m, True), line, count=1)
+            lines[i] = line
+        if lines != original:
             shutil.copy2(full, full + ".bak." + str(int(time.time())))
-            with open(full, "w", encoding="utf-8") as f:
-                f.write(content)
+            with open(full, "wb") as f:
+                data = "".join(lines).encode("utf-8")
+                f.write((b"\xef\xbb\xbf" + data) if has_bom else data)
             changed_files.append(os.path.relpath(full, path))
     return {"files": changed_files, "count": changed_count}
 

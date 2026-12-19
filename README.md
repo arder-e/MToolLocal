@@ -169,6 +169,8 @@ build_exe.bat
 
 **关于界面文本为什么要改原脚本**：Ren'Py 的 `strings` 块只对对白、`_()` 包裹的字符串、菜单选项生效。screen 里裸写的 `textbutton "Start Game"` 这类界面文本不会被翻译。所以勾选「自动包裹界面文本」后，工具会把这类裸字符串改成 `textbutton _("Start Game")`——只加 `_()` 标记，不改显示逻辑，写前会把原 `.rpy` 备份成 `.bak.<时间戳>`，且重复写入是幂等的（不会重复包裹）。角色名 `Character("...")` 同理。
 
+**包裹范围是严格按语法位置限定的**：只包裹界面语句行首的字面量（`text` / `textbutton` / `label` / `button` / `tooltip`）和 `Character("...")` 的第一个参数（动态角色名如 `Character("[persistent.y]")` 不包）。**不会**全局替换同名文本：菜单选项 `"India":` 必须保持裸字符串（包上 `_()` 会导致 Ren'Py 报 `expected menuitem`），`$ repadd("India", ...)`、列表/字典里的数据值不包（否则值被翻译会破坏游戏逻辑），对白也不包。
+
 如果不想改动任何原脚本，取消勾选该选项即可，但那样只有对白/菜单/`_()` 文本会被翻译。
 
 如果游戏启用了 `define config.defer_tl_scripts = True`，`tl/` 目录下的文件只能含 `translate` 块，本工具生成的文件符合这个要求。
