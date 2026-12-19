@@ -42,10 +42,14 @@ def build_prompt(src, tgt, glossary, context=None, template=None):
 
 
 _PLACEHOLDER_RE = re.compile(r"<<(\d+)>>")
+# 掩码范围 = Ren'Py 控制符（TOKEN）+ 美元金额（如 $15、$20+、$9.99）。
+# 实测本地小模型遇到 "($15)" / "($20+)" 会在 "$" 处直接停止输出（输出「而最高档位（$」），
+# 句子后半截被静默丢掉；金额本来就应原样保留，替换成占位标记后模型能完整翻译并还原。
+_MASK_TOKEN = re.compile(r'\[[^\[\]]+\]|\{[^{}]+\}|\\n|%[a-zA-Z]|\$\d[\d,]*(?:\.\d+)?\+?')
 
 
 def _mask_tokens(text):
-    """把控制符替换成中性占位标记 <<0>> <<1>> …，返回 (替换后文本, 原始控制符列表)。
+    """把控制符/美元金额替换成中性占位标记 <<0>> <<1>> …，返回 (替换后文本, 原始列表)。
 
     小模型常把 [Sigh] / [oc] 这类像英文单词的方括号控制符当正文翻译或直接删掉，
     换成不带语义的编号标记后绝大多数模型都会原样保留。
@@ -53,7 +57,7 @@ def _mask_tokens(text):
     tokens = []
     out = []
     last = 0
-    for m in TOKEN.finditer(text):
+    for m in _MASK_TOKEN.finditer(text):
         out.append(text[last:m.start()])
         tokens.append(m.group(0))
         out.append("<<%d>>" % (len(tokens) - 1))
