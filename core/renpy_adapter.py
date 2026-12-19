@@ -17,21 +17,23 @@ except Exception:  # 允许作为独立模块导入
 
 # Ren'Py 的 strings 块只对：对白、_() 包裹的字符串、菜单选项生效。
 # screen 中裸写的 text/textbutton/label 字符串不会被翻译，必须先包上 _()。
+# 所有字符串字面量都按「反斜杠转义」规则匹配：\\. 先把 \" \' \\ 等转义对整体吃掉，
+# 否则含转义引号的文本（如 "considered \"non-canon\""、"\"Cheats\" section"）会被截断。
 SAY_LINE = re.compile(
-    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s+)?(["\'])((?:(?!\1).){2,500})\1'
+    r'^\s*(?:[A-Za-z_][\w\[\]\.]*\s+)?(["\'])((?:\\.|(?!\1).){2,500})\1'
     r'(?:\s+(?:id|if|from|with|at|behind|as)\b.*)?$'
 )
-UNDERSCORE_STRING = re.compile(r'(?<![\w])_\(\s*(["\'])((?:(?!\1).){2,500})\1\s*\)')
-MENU_LINE = re.compile(r'^\s*(["\'])((?:(?!\1).){1,200})\1\s*:\s*(?:#.*)?$')
-UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:(?!\2).){1,200})\2')
+UNDERSCORE_STRING = re.compile(r'(?<![\w])_\(\s*(["\'])((?:\\.|(?!\1).){2,500})\1\s*\)')
+MENU_LINE = re.compile(r'^\s*(["\'])((?:\\.|(?!\1).){1,200})\1\s*:\s*(?:#.*)?$')
+UI_LINE = re.compile(r'^\s*(text|textbutton|label|button)\s+(["\'])((?:\\.|(?!\2).){1,400})\2')
 # 函数调用里的可见提示：renpy.notify("...") / renpy.notify(_("..."))
 NOTIFY_CALL = re.compile(
     r"""\brenpy\.notify\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1).){1,300})\1""")
-CHARACTER_NAME = re.compile(r'\bCharacter\(\s*(["\'])((?:(?!\1).){1,200})\1')
+CHARACTER_NAME = re.compile(r'\bCharacter\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1')
 # 已被工具/脚本包裹过的角色名 Character(_("Name"), ...)：
 # 若不单独识别，会被 UNDERSCORE_STRING 当成普通 _() 字符串，导致“不翻译角色名”失效。
 CHARACTER_WRAPPED_NAME = re.compile(
-    r'\bCharacter\(\s*_\(\s*(["\'])((?:(?!\1).){1,200})\1\s*\)')
+    r'\bCharacter\(\s*_\(\s*(["\'])((?:\\.|(?!\1).){1,400})\1\s*\)')
 TOKEN = re.compile(r'\[[^\[\]]+\]|\{[^{}]+\}|\\n|%[a-zA-Z]')
 FONT_NAME = re.compile(r'(["\'])([^"\']+\.(?:ttf|otf|ttc))(?:\1)', re.IGNORECASE)
 DEFAULT_FONTS = ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"]
@@ -411,11 +413,14 @@ def extract(path, include_rpyc=False):
 
 
 # 界面语句：text / textbutton / label / button / tooltip 后的第一个字面量
+# 字符串体内必须允许反斜杠转义（\" \' \\ 等），否则 "considered \"non-canon\"..." 这类
+# 含转义引号的字符串会在转义引号处被截断，_() 插进字符串中间导致脚本语法错误。
+_WRAP_STR_BODY = r'((?:\\.|(?!\2).){1,400})'
 _WRAP_UI_STMT = re.compile(
-    r'^(\s*(?:text|textbutton|label|button|tooltip)\s+)(["\'])((?:(?!\2).){1,200})\2')
+    r'^(\s*(?:text|textbutton|label|button|tooltip)\s+)(["\'])' + _WRAP_STR_BODY + r'\2')
 # 角色定义：Character("Name", ...)
 _WRAP_CHAR_DEF = re.compile(
-    r'(\bCharacter\(\s*)(["\'])((?:(?!\2).){1,200})\2')
+    r'(\bCharacter\(\s*)(["\'])' + _WRAP_STR_BODY + r'\2')
 _WRAP_SKIP_STMT = re.compile(
     r'^\s*(?:\$|python\b|init\s+python\b|def\b|class\b)')
 
