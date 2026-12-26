@@ -18,6 +18,21 @@ function setStatus(text, cls) {
   $("dot").className = "dot " + (cls || "");
 }
 
+function outlineColorOption(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (["light", "white", "浅色", "白色", "白", "白边"].includes(v)) return "light";
+  if (v.startsWith("#")) {
+    let h = v.slice(1);
+    if (h.length === 8) h = h.slice(0, 6);
+    if (h.length === 3) h = h.split("").map(c => c + c).join("");
+    if (/^[0-9a-f]{6}$/.test(h)) {
+      const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+      return (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? "light" : "dark";
+    }
+  }
+  return "dark";
+}
+
 function providerLabelHint() {
   const p = $("provider").value;
   const hints = {
@@ -47,6 +62,8 @@ function fillConfig(cfg) {
   $("fontSize").value = cfg.font_size ?? 28;
   $("choiceFontSize").value = cfg.choice_font_size ?? 28;
   $("fontOffset").value = cfg.font_size_offset ?? 0;
+  $("outlineSize").value = cfg.outline_size ?? 2;
+  $("outlineColor").value = outlineColorOption(cfg.outline_color);
   $("forceLang").checked = cfg.force_language !== false;
   $("wrapUi").checked = cfg.wrap_ui_strings !== false;
   $("translateNames").checked = cfg.translate_names === true;
@@ -74,6 +91,8 @@ function readConfig() {
     font_size: Number($("fontSize").value || 28),
     font_size_offset: Number($("fontOffset").value || 0),
     choice_font_size: Number($("choiceFontSize").value || 28),
+    outline_size: Number($("outlineSize").value || 0),
+    outline_color: $("outlineColor").value === "light" ? "light" : "dark",
     force_language: $("forceLang").checked,
     wrap_ui_strings: $("wrapUi").checked,
     translate_names: $("translateNames").checked,
@@ -295,6 +314,8 @@ $("applyBtn").onclick = async () => {
     font_path: cfg.font_path, font_size: cfg.font_size,
     font_size_offset: cfg.font_size_offset,
     choice_font_size: cfg.choice_font_size,
+    outline_size: cfg.outline_size,
+    outline_color: cfg.outline_color,
     force_language: cfg.force_language, wrap_ui_strings: cfg.wrap_ui_strings,
     lang_toggle: cfg.lang_toggle, lang_toggle_key: cfg.lang_toggle_key,
     translate_names: cfg.translate_names
@@ -302,7 +323,7 @@ $("applyBtn").onclick = async () => {
   const wrap = r.wrapped || {};
   alert(r.ok
     ? `已写入 ${r.count} 条译文（跳过 ${r.skipped} 条控制符校验失败）。\n` +
-      `对白字号：${cfg.font_size}（偏移 ${cfg.font_size_offset}）· 对话选择框字号：${cfg.choice_font_size} · 角色名：保留游戏原始字号未改动\n` +
+      `对白字号：${cfg.font_size}（偏移 ${cfg.font_size_offset}）· 对话选择框字号：${cfg.choice_font_size} · 文字描边：${(cfg.outline_size || 0) > 0 ? cfg.outline_size + "px（" + (cfg.outline_color === "light" ? "浅色/白边" : "深色/黑边") + "）" : "关闭"} · 角色名：保留游戏原始字号未改动\n` +
       `角色名：${cfg.translate_names ? "照常翻译" :
         `不翻译（跳过 ${r.names_skipped || 0} 条，保留 _() 包裹）`}\n` +
       `游戏内切换：${cfg.lang_toggle ? "按 " + cfg.lang_toggle_key + " 切换中文/原语言" : "未开启"}\n` +
@@ -343,7 +364,7 @@ $("savePrompt").onclick = async () => {
   const template = $("promptBox").value;
   if (!template.trim()) return alert("提示词不能为空");
   const r = await api("/api/prompt/save", { template });
-  $("promptMsg").textContent = r.ok ? "已保存，下次翻译即生效。" : "保存失败";
+  $("promptMsg").textContent = r.ok ? "已保存；缓存不会被自动清空，旧缓存仍会命中，如需重译请手动清空当前游戏缓存。" : "保存失败";
   if (!r.ok) alert(r.error || "保存失败");
 };
 
@@ -351,7 +372,7 @@ $("resetPrompt").onclick = async () => {
   if (!confirm("确定恢复为默认提示词？当前编辑的内容会被覆盖。")) return;
   const r = await api("/api/prompt/reset", {});
   $("promptBox").value = r.template || "";
-  $("promptMsg").textContent = "已恢复默认提示词。";
+  $("promptMsg").textContent = "已恢复默认提示词；缓存不会被自动清空，旧缓存仍会命中，如需重译请手动清空当前游戏缓存。";
 };
 
 $("clearCache").onclick = async () => {

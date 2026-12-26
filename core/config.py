@@ -66,6 +66,102 @@ STRICT RULES:
 )
 
 
+# 内置默认术语表：Ren'Py 界面短词、游戏机制、恋爱/成人向高频词、星期缩写。
+# 只收“字面直译容易错、且基本无歧义”的词；Right/On/Off 这类多义词故意不放（会误伤对白）。
+# 可在控制台「术语表」页自由增删；参与缓存 key，改动后旧缓存不再命中。
+DEFAULT_GLOSSARY_PAIRS = (
+    # Ren'Py 通用界面
+    ("Help", "帮助"),
+    ("Walkthrough", "攻略"),
+    ("Credits", "制作人员名单"),
+    ("Gallery", "图库"),
+    ("Replay", "回放"),
+    ("Preferences", "设置"),
+    ("Main Menu", "主菜单"),
+    ("History", "历史记录"),
+    ("Quick Save", "快速存档"),
+    ("Quick Load", "快速读取"),
+    ("Auto-Forward Time", "自动前进时间"),
+    ("Text Speed", "文字速度"),
+    ("Music Volume", "音乐音量"),
+    ("Sound Volume", "音效音量"),
+    ("Voice Volume", "语音音量"),
+    ("Mute All", "全部静音"),
+    ("Display", "显示"),
+    ("Window", "窗口"),
+    ("Fullscreen", "全屏"),
+    ("Language", "语言"),
+    ("Unseen Text", "未读文本"),
+    ("After Choices", "选项之后"),
+    ("Transitions", "转场效果"),
+    ("Empty Slot", "空存档位"),
+    ("Page Up", "上一页"),
+    ("Page Down", "下一页"),
+    ("Overwrite", "覆盖"),
+    ("Confirm", "确认"),
+    ("Back", "返回"),
+    ("Return", "返回"),
+    ("Outline", "描边"),
+    # 游戏机制 / 系统
+    ("Affection", "好感度"),
+    ("Corruption", "堕落度"),
+    ("Route", "路线"),
+    ("Ending", "结局"),
+    ("Unlock", "解锁"),
+    ("Locked", "未解锁"),
+    ("Cheat", "作弊"),
+    ("Hint", "提示"),
+    ("Quest", "任务"),
+    ("Objective", "目标"),
+    ("Inventory", "物品栏"),
+    ("Reward", "奖励"),
+    ("CG", "CG"),
+    ("Tutorial", "教程"),
+    ("Difficulty", "难度"),
+    # 恋爱 / 成人向高频词
+    ("Exhibition", "暴露"),
+    ("Exhibitionism", "暴露癖"),
+    ("Voyeurism", "窥视癖"),
+    ("Peeping", "偷窥"),
+    ("Groping", "抚摸"),
+    ("Titjob", "乳交"),
+    ("Handjob", "手交"),
+    ("Blowjob", "口交"),
+    ("Footjob", "足交"),
+    ("Creampie", "内射"),
+    ("Cuckold", "绿帽"),
+    ("Cuck", "绿帽"),
+    ("Blackmail", "勒索"),
+    ("Filthy", "淫荡"),
+    ("Good Wife", "贤妻"),
+    ("Milf", "熟女"),
+    ("Lingerie", "情趣内衣"),
+    ("Panties", "内裤"),
+    ("Bra", "胸罩"),
+    ("Nude", "裸体"),
+    ("Strip", "脱衣"),
+    ("Aroused", "动情"),
+    ("Horny", "发情"),
+    ("Foreplay", "前戏"),
+    ("Orgasm", "高潮"),
+    ("Make out", "热吻"),
+    ("Hook up", "发生关系"),
+    ("One-night stand", "一夜情"),
+    # 星期缩写（模型常把 Sat/Sun/Mon 直译成 土/太阳/一）
+    ("Mon", "周一"),
+    ("Tue", "周二"),
+    ("Wed", "周三"),
+    ("Thu", "周四"),
+    ("Fri", "周五"),
+    ("Sat", "周六"),
+    ("Sun", "周日"),
+)
+DEFAULT_GLOSSARY = [
+    {"id": "preset-%02d" % (i + 1), "src": s, "dst": d}
+    for i, (s, d) in enumerate(DEFAULT_GLOSSARY_PAIRS)
+]
+
+
 DEFAULT_CONFIG = {
     # 翻译接口：lmstudio（本地大模型）/ google（谷歌免费接口）/ microsoft（微软免费接口）
     "provider": "lmstudio",
@@ -86,6 +182,10 @@ DEFAULT_CONFIG = {
     "font_size_offset": 0,
     # 对话选择框（菜单选项按钮）字号，独立可调；角色名保持游戏原始字号不改
     "choice_font_size": 28,
+    # 对白与对话选择文字描边：0=关闭；建议 2~3
+    "outline_size": 2,
+    # 描边颜色只给两档：dark=深色（黑色描边）/ light=浅色（白色描边）；旧配置里的十六进制色值仍兼容
+    "outline_color": "dark",
     "force_language": True,
     "wrap_ui_strings": True,
     # 角色名默认不翻译：源文件保留 Character(_("Name")) 包裹，但不写入译文，
@@ -94,7 +194,7 @@ DEFAULT_CONFIG = {
     "lang_toggle": True,
     "lang_toggle_key": "F8",
     "prompt_template": DEFAULT_PROMPT_TEMPLATE,
-    "glossary": []
+    "glossary": [dict(g) for g in DEFAULT_GLOSSARY]
 }
 
 

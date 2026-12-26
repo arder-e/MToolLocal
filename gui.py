@@ -60,6 +60,32 @@ ORANGE = "#d29922"
 ENGINE_LABELS = ("Ren'Py（译文补丁）", "Unity（实时桥接）")
 SRC_LANGS = ("ja", "en", "ko", "zh-CN", "auto")
 TGT_LANGS = ("zh-CN", "en", "ja", "ko")
+OUTLINE_COLOR_LABELS = ("深色", "浅色")
+OUTLINE_COLOR_VALUES = {"深色": "dark", "浅色": "light"}
+
+
+def _outline_color_label(value):
+    """配置值（dark/light/旧十六进制色值）→ 下拉框显示项。"""
+    low = str(value or "").strip().lower()
+    if low in ("light", "white", "浅色", "白色", "白", "白边"):
+        return "浅色"
+    if low.startswith("#"):
+        hexv = low[1:]
+        if len(hexv) in (6, 8):
+            hexv = hexv[:6]
+        elif len(hexv) == 3:
+            hexv = "".join(c * 2 for c in hexv)
+        try:
+            r, g, b = (int(hexv[i:i + 2], 16) for i in (0, 2, 4))
+            return "浅色" if (r * 299 + g * 587 + b * 114) / 1000 >= 128 else "深色"
+        except Exception:
+            pass
+    return "深色"
+
+
+def _outline_color_value(label):
+    """下拉框显示项 → 配置值（dark/light）。"""
+    return OUTLINE_COLOR_VALUES.get(str(label or "").strip(), "dark")
 WINDOW_TITLE = "MToolLocal · 本地游戏翻译工作台（拖放版）"
 SINGLETON_MUTEX = "Local\\MToolLocal.DnD.Singleton"
 _singleton_handle = None  # 保持句柄存活到进程结束，防止重复打开多个 GUI 窗口
@@ -411,6 +437,8 @@ class App:
         self.var_provider = tk.StringVar(value=PROVIDER_LABELS[0])
         self.var_http_proxy = tk.StringVar()
         self.var_choice_size = tk.StringVar()
+        self.var_outline_size = tk.StringVar()
+        self.var_outline_color = tk.StringVar(value=OUTLINE_COLOR_LABELS[0])
         self.var_lm_url = tk.StringVar()
         self.var_model = tk.StringVar()
         self.var_src_lang = tk.StringVar()
@@ -733,6 +761,16 @@ class App:
         self.key_preview = tk.Label(fields2, text="→ K_F8", bg=PANEL, fg=ACCENT, font=self.f_small)
         self.key_preview.pack(side="left")
 
+        fields3 = tk.Frame(card2, bg=PANEL)
+        fields3.pack(fill="x", padx=12, pady=(0, 6))
+        small_field(fields3, "文字描边（0=关闭）", self.var_outline_size, 4, 0, 8, 1)
+        tk.Label(fields3, text="描边颜色", bg=PANEL, fg=MUTED, font=self.f_small).pack(
+            side="left", padx=(0, 6))
+        ttk.Combobox(fields3, textvariable=self.var_outline_color, values=OUTLINE_COLOR_LABELS,
+                     state="readonly", width=5, font=self.f_small).pack(side="left", padx=(0, 14))
+        tk.Label(fields3, text="深色=黑边，浅色=白边；对白与对话选择文字外描边，背景与文字颜色接近时更易阅读",
+                 bg=PANEL, fg=MUTED, font=self.f_small).pack(side="left")
+
         checks = tk.Frame(card2, bg=PANEL)
         checks.pack(fill="x", padx=12, pady=(8, 2))
         CheckBox(checks, "强制切换到补丁语言", self.var_force_lang,
@@ -749,6 +787,8 @@ class App:
                         text="「对白字号」作用于对白、界面、按钮、输入框、标题等文本（可再叠加字号偏移）；"
                              "「对话选择框字号」单独控制对话选项按钮的大小（gui.choice_button_text_size），不叠加偏移。\n"
                              "角色名保留游戏自身设置的默认字号，工具不改动（不再写入 gui.name_text_size）。\n"
+                             "「文字描边」给对白和对话选择文字加外描边（0=关闭，默认 2px 深色），"
+                             "适合背景与文字颜色接近、看不清的游戏；描边颜色只有「深色（黑边）/ 浅色（白边）」两档可选。\n"
                              "开启「一键切换语言」后，进游戏按快捷键即可在「中文补丁」和「游戏原语言」间即时切换，"
                              "重启后保持上次选择；逻辑写死在 game/mtool_local_lang.rpy，离线可用，删掉该文件即还原。"
                              "快捷键写 F8 / Space 即可，工具自动转成 Ren'Py 键名（K_F8 / K_SPACE），"
@@ -770,7 +810,7 @@ class App:
                  "翻译接口三选一：本地 LM Studio（可改提示词/术语表）、谷歌免费接口、微软免费接口"
                  "（后两者无需申请 Key，但需联网且不支持提示词/术语表）；免费接口失败时可换接口或填代理后重试。\n"
                  "补丁写入后游戏可完全离线运行，不再需要翻译接口；游戏内按快捷键（默认 F8）在中文补丁和原语言间切换。\n"
-                 "修改提示词/恢复默认会清空译文缓存；修改本页设置后，点「保存配置」或直接扫描、翻译、写入都会自动保存。")
+                 "修改提示词/恢复默认不会自动清空译文缓存；修改本页设置后，点「保存配置」或直接扫描、翻译、写入都会自动保存。")
         th.pack(fill="x", padx=12, pady=(0, 10))
         self._autowrap(th, tips, margin=32)
 
@@ -911,8 +951,8 @@ class App:
         hint = tk.Label(
             card, bg=PANEL, fg=MUTED, font=self.f_small, anchor="w", justify="left",
             text="可用占位符：{{SRC_LABEL}} 源语言、{{TGT}} 目标语言、{{GLOSSARY}} 术语表、"
-                 "{{CONTEXT}} 上下文。保存后立即生效；若修改了内容会自动清空译文缓存，"
-                 "避免旧规则生成的译文混进新结果。")
+                 "{{CONTEXT}} 上下文。保存后立即生效；不会自动清空译文缓存（旧缓存仍会命中，"
+                 "如需重译请到「运行日志」页手动清空当前游戏缓存）。")
         hint.pack(fill="x", padx=12, pady=(0, 8))
         self._autowrap(hint, card, margin=32)
 
@@ -988,6 +1028,8 @@ class App:
         self.var_font_size.set(str(cfg.get("font_size", 28)))
         self.var_font_offset.set(str(cfg.get("font_size_offset", 0)))
         self.var_choice_size.set(str(cfg.get("choice_font_size", 28)))
+        self.var_outline_size.set(str(cfg.get("outline_size", 2)))
+        self.var_outline_color.set(_outline_color_label(cfg.get("outline_color", "dark")))
         self.var_force_lang.set(cfg.get("force_language", True) is not False)
         self.var_wrap_ui.set(cfg.get("wrap_ui_strings", True) is not False)
         self.var_lang_toggle.set(cfg.get("lang_toggle", True) is not False)
@@ -1060,6 +1102,8 @@ class App:
             "font_size": self._to_int(self.var_font_size.get(), 28, 8, 72),
             "font_size_offset": self._to_int(self.var_font_offset.get(), 0, -30, 30),
             "choice_font_size": self._to_int(self.var_choice_size.get(), 28, 8, 72),
+            "outline_size": self._to_int(self.var_outline_size.get(), 2, 0, 8),
+            "outline_color": _outline_color_value(self.var_outline_color.get()),
             "force_language": bool(self.var_force_lang.get()),
             "wrap_ui_strings": bool(self.var_wrap_ui.get()),
             "translate_names": bool(self.var_translate_names.get()),
@@ -1527,6 +1571,8 @@ class App:
                     font_size=cfg.get("font_size", 28),
                     font_size_offset=cfg.get("font_size_offset", 0),
                     choice_font_size=cfg.get("choice_font_size", 28),
+                    outline_size=cfg.get("outline_size", 2),
+                    outline_color=cfg.get("outline_color", "dark"),
                     force_language=cfg.get("force_language", True),
                     wrap_ui_strings=cfg.get("wrap_ui_strings", True),
                     lang_toggle=cfg.get("lang_toggle", True),
@@ -1570,7 +1616,7 @@ class App:
         self._update_cache_info(force=True)
         msg = (
             "补丁共 %s 条译文（本次新增 %s、更新 %s；已保留未改动的旧译文；跳过 %s 条控制符校验失败；其中通知/提示 %s 条走运行时翻译）。\n"
-            "对白字号：%s（偏移 %s）· 对话选择框字号：%s · 角色名：保留游戏原始字号未改动\n"
+            "对白字号：%s（偏移 %s）· 对话选择框字号：%s · 文字描边：%s（%s）· 角色名：保留游戏原始字号未改动\n"
             "切换语言：%s\n角色名翻译：%s\n"
             "界面文本包裹：%s 处（原脚本已备份）\n文件：\n%s"
         ) % (
@@ -1578,6 +1624,9 @@ class App:
             r.get("skipped", 0) + r.get("notify_skipped", 0),
             r.get("notify_count", 0),
             cfg.get("font_size"), cfg.get("font_size_offset"), cfg.get("choice_font_size"),
+            ("%dpx" % int(cfg.get("outline_size", 2) or 0)) if int(cfg.get("outline_size", 2) or 0) > 0 else "关闭",
+            ("深色（黑边）" if str(cfg.get("outline_color", "dark")).strip().lower()
+             not in ("light", "white", "浅色", "白色", "白", "白边") else "浅色（白边）"),
             "按 %s 切换中文/原语言" % cfg.get("lang_toggle_key") if cfg.get("lang_toggle") else "未开启",
             names_msg,
             wrap.get("count", 0), "\n".join(r.get("files", [])),
@@ -1679,9 +1728,9 @@ class App:
         old = backend.config.get().get("prompt_template", "")
         backend.config.update({"prompt_template": template})
         if template != old:
-            backend.clear_all_caches()
-            backend.log("提示词已修改，全部游戏的译文缓存已清空", "warn")
-            self.var_prompt_msg.set("已保存，下次翻译即生效；全部游戏的旧译文缓存已清空。")
+            # 缓存永不自动删除：只提示，由用户自己决定何时手动清空
+            backend.log("提示词已修改（缓存未自动清空，旧缓存仍会命中；如需重译请手动清空）")
+            self.var_prompt_msg.set("已保存；缓存不会被自动清空，旧缓存仍会命中，如需重译请手动清空当前游戏缓存。")
         else:
             self.var_prompt_msg.set("已保存（内容未变化）。")
         self._update_cache_info(force=True)
@@ -1691,10 +1740,9 @@ class App:
                                    parent=self.root):
             return
         backend.config.update({"prompt_template": DEFAULT_PROMPT_TEMPLATE})
-        backend.clear_all_caches()
-        backend.log("提示词已恢复默认，全部游戏的译文缓存已清空", "warn")
+        backend.log("提示词已恢复默认（缓存未自动清空，旧缓存仍会命中；如需重译请手动清空）")
         self._load_prompt()
-        self.var_prompt_msg.set("已恢复默认提示词，全部游戏的旧译文缓存已清空。")
+        self.var_prompt_msg.set("已恢复默认提示词；缓存不会被自动清空，旧缓存仍会命中，如需重译请手动清空当前游戏缓存。")
         self._update_cache_info(force=True)
 
     # ================= 日志 / 缓存 =================

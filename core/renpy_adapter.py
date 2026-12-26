@@ -91,6 +91,7 @@ KIND_LABEL = {
     "tip": "提示框/悬停(需包裹)",
     "input": "输入框提示(需包裹)",
     "data": "任务/数据文本(需包裹)",
+    "data_field": "数据文本(面板/字典)",
     "character": "角色名(需包裹)",
     "notify": "通知/提示(运行时)",
 }
@@ -209,69 +210,326 @@ def _rpyc_unicode_strings(file):
     return out
 
 
-# rpyc 里混有大量代码字符串（标签名、表达式、控制语句），必须严格过滤。
-_RPYC_CODE_STARTS = re.compile(
-    r'^(play |stop |scene |show |hide |with |queue |window |camera |layer |'
-    r'transform |screen |label |menu |if |elif |else |while |for |return |jump |call |'
-    r'init |define |default |style |set |python |pass |pause |class |def |import |from |'
-    r'@|\$|#)', re.IGNORECASE)
-_RPYC_CODE_CALL = re.compile(r'^[A-Za-z_][\w\.]*\([^\n]*\)$')  # SetScreenVariable("x", "y")
-_RPYC_ASSIGN = re.compile(r'^[A-Za-z_][\w\.\[\]\'"]*\s*(?:[+\-*/]?=)(?!=)')
+# ---------- .rpyc 编译脚本的「可见文本」判定 ----------
+# rpyc 里混着两类字符串：脚本/界面里显示给玩家的文本（对白、选项、界面文字、任务名……）
+# 和 Python 源码/参数等代码字符串。旧版靠「语句关键字开头」「以括号引号开头」「单个词」等
+# 规则做排除，结果误杀了很多真实文本：
+#   - "If ..." / "With ..." / "For ..." / "While ..." / "Show ..." / "Stop ..." / "Call ..." /
+#     "From ..." / "Play ..." / "Hide ..." 开头的对白和选项（被当成 Ren'Py 语句关键字）
+#   - "[Mom()]! ..." 这类占位符开头、"{size=-6}*Whispering* ..." 这类标签开头、
+#     "(As Dylan) ..." 这类括号开头的选项、'"..."' / "'Cause ..." 这类引号开头的对白
+#   - "*Sigh*" / "*MOAN*" 这类拟声单字、单字选项 "Yes/No/Continue/Admit/Stay/Stop"、
+#     含换行的多行对白（"xx\n{nar}She said...{/nar}"）、超过 400 字的长段落
+# 这些都会导致游戏里残留英文。现在改为「只排除明显是代码的形态，其余一律保留」：
+# 多提取几条代码常量至多是 strings 块多几条永远用不到的条目，无显示影响；漏提取则必定残留英文。
+_RPYC_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ogg", ".wav", ".mp3", ".webm", ".avi",
+              ".ttf", ".otf", ".ttc", ".rpy", ".rpyc", ".rpa", ".rpym", ".rpt")
+# 小写开头的语句关键字才过滤（区分大小写）：对白 "If ..." "Show ..." "Stop ..." 首字母大写，
+# 不能被当成语句；真正编译进 rpyc 的语句片段（"stop bgs fadeout 1.0"）是小写开头。
+_RPYC_STMT = re.compile(
+    r'^(?:play|stop|queue|scene|show|hide|with|window|camera|layer|transform|screen|label|menu|'
+    r'if|elif|else|while|for|return|jump|call|init|define|default|style|set|python|pass|pause|'
+    r'class|def|import|from|try|except|finally|raise|assert|del|global|nonlocal|yield|async|await|'
+    r'exec|print)\b')
+# 代码痕迹（函数调用/属性访问/等号比较/资源路径）——出现在句子里也几乎不可能是对白
 _RPYC_CODE_MARK = re.compile(
-    r'(Dissolve\(|Fade\(|SetVariable\(|Function\(|Jump\(|random\.|renpy\.|'
-    r'persistent\.|store\.|config\.| == |screen |/[a-z]+\.webp|\.(png|jpg|jpeg|webp|webm|ogg|wav|mp3|ttf|otf|ttc)|'
-    r'\.[A-Za-z_]\w*\()',
-    re.IGNORECASE)
-_RPYC_LABEL = re.compile(r'^[\w\-]+$')  # 纯标识符（标签/变量名），无空格无标点
-_RPYC_NUMBER = re.compile(r'^[\s\d\.,\(\)\-]+$')  # 纯数值 / 坐标元组，如 0.5 / (0.5, 0.5)
+    r'(?:Dissolve|Fade|SetVariable|SetScreenVariable|SetField|SetDict|ToggleSetMembership|Function|'
+    r'Jump|Call|Show|Hide|ShowMenu|SelectedIf|RemoveFromDict|AddToSet|GenerateFsFile|FileAction|'
+    r'FileScreenshot|FileTime|FilePageNameInputValue|Preference|FieldValue|ColorPicker|'
+    r'DynamicDisplayable|IncrementVariable|AlphaMask|Frame|Transform|TintMatrix|Borders|Pixellate|'
+    r'ModPref|ModNav|ModHelp|At|Text|Image|Fixed|Vpgrid|Viewport|Window|Button|ConditionSwitch|'
+    r'SnowBlossom|AlphaDissolve|ImageDissolve)\('
+    r'|random\.|renpy\.|persistent\.|store\.|config\.|gui\.| == | != |/[a-z_]+\.(?:webp|png|jpg|jpeg|ogg|mp3|wav)'
+    r'|(?i:/.(?:png|jpg|jpeg|webp|ogg|wav|mp3|webm|ttf|otf|ttc|rpy|rpyc|rpa)/b)'
+    r'|\.[A-Za-z_]\w*\(')
+_RPYC_CODE_CALL = re.compile(r'^[A-Za-z_][\w\.]*\([^\n]*\)$')   # SetScreenVariable("x", "y") / Frame(...)
+_RPYC_ASSIGN = re.compile(r'^[A-Za-z_][\w\.\[\]\'"]*\s*(?:[+\-*/]?=)(?!=)')
+_RPYC_NUMBER = re.compile(r'^[\s\d\.,\(\)\-]+$')                 # 纯数值 / 坐标元组 (0.5, 0.5)
+_RPYC_CODE_LINE = re.compile(                                     # 多行块里任意一行像代码就判为代码
+    r'^\s*(?:def |class |import |from |for |while |if |elif |else\s*:|try\s*:|except|finally|'
+    r'return\b|raise |assert |@|\$|[A-Za-z_][\w\.]*\s*(?:[+\-*/]?=)(?!=)|[A-Za-z_][\w\.]*\()')
+_RPYC_TAG_STRIP = re.compile(r"\[[^\[\]]*\]|\{[^{}]*\}")
+_RPYC_CJK = re.compile(r"[\u3000-\u9fff\uac00-\ud7af]")
+# 撇号/所有格（Don't / it's / girls' / ]'s），不算引号
+_RPYC_APOSTROPHE = re.compile(
+    r"(?<=[A-Za-z])'(?=[A-Za-z])|\]'s\b|'s\b|(?<=[A-Za-z])'(?=\s|$|[.,!?;:])|'(?=[A-Za-z])")
+# 编译元数据/类名等被 pickle 记成字符串的代码词（纯大写单词另按长度限制）
+_RPYC_CODE_WORDS = set("""
+ArgumentInfo Button Default Define DismissBehavior EarlyPython False Grid If Image Init Input Jump Label Menu
+MultiBox NearRect None Null OnEvent Parameter Pass PyCode PyExpr Python RawBlock RawMultipurpose RawOn RawRepeat
+Return RevertableDict SLBlock SLDefault SLDisplayable SLFor SLIf SLPython SLScreen SLTransclude SLUse Say Scene
+Screen Signature Style Text Timer Transform True UserStatement While Window With RevertableList RevertableSet
+Object Store Action Displayable Container Viewport Vbox Hbox Fixed Frame Bar Slider TextButton ImageButton
+MouseTooltip Drag DragGroup Character DynamicCharacter ADVCharacter NVLCharacter
+Show Hide Call Down
+""".split())
+
+
+def _rpyc_words(s):
+    # 允许单字母词（I / a），否则 "I know." "May I?" 这种短对白会被当成「只有 1 个词」误杀
+    return re.findall(r"[^\W\d_]+", _RPYC_TAG_STRIP.sub(" ", s))
+
+
+def _rpyc_forbidden(clean, digits_ok=False):
+    """clean 里是否带代码痕迹：数字、下划线标识符、空白包夹的算术/比较符、函数调用、属性访问、残留引号。
+    digits_ok=True 用于占位符/括号/引号开头的对白与选项：正文里的数字（Part 2、24/7）是正常文本，
+    不应当成代码，否则 "[game_title_short] Part 2 needs ..." 这类整句会被误丢。"""
+    pat = r'\w+\(|\s[*/+\-<>=]\s|==|!=|<=|>=|\.[A-Za-z_]'
+    if not digits_ok:
+        pat = r'\d|_|' + pat
+    else:
+        pat = r'_|' + pat
+    if re.search(pat, clean):
+        return True
+    if re.search(r'"\s*:\s*["\'{\[]|"\s*[,)}\]]|"\s+"', clean):
+        return True                      # 字典/列表式引号结构
+    return "'" in _RPYC_APOSTROPHE.sub("", clean)
+
+
+def _rpyc_token_visible(t):
+    """无空格单 token：拟声（*Sigh*）、占位符单句（[Mom()]!）、首字母大写的单词选项/按钮（Yes/Stay/Continue）。"""
+    if re.match(r'^[A-Za-z_]\w*\.[A-Za-z_]', t):
+        return False                     # 属性链/对象访问：awammp.awam1
+    if any(ch in t for ch in "[]{}"):
+        if re.match(r"^[A-Za-z]?['\"]", t):
+            return False                 # f"..." / u'...' 这类带前缀的字面量
+        if '"' in t or "'" in t:
+            return False
+        if _RPYC_CODE_MARK.search(t) or _RPYC_CODE_CALL.match(t):
+            return False
+        return bool(re.search(r"[^\W\d_]{2,}", t))
+    if "_" in t or any(ch.isdigit() for ch in t):
+        return False
+    alpha = "".join(re.findall(r"[^\W\d_]", t))
+    if not alpha:
+        return False
+    if len(alpha) == 1:
+        # "I..." / "I?" / "A..." 这类单字母 + 省略号/问号的犹豫对白
+        return t[0] in "IA" and len(t) >= 2 and bool(re.fullmatch(r"[IA][?!.…]+", t))
+    # 纯单词（可带撇号/连字符/句末标点）：Yes / Stay / *Sigh* / Touché. / Mmm-hmm.
+    if re.fullmatch(r"[*~]?[^\W\d_]+(?:['\-][^\W\d_]+)*(?:[*!?.…~]+)?", t):
+        if t[0] in "*~":
+            return True
+        if alpha.isupper():
+            # 全大写：带感叹/省略号的是喊叫（SICK! / YES! / OK...），否则仅接受 2~3 字母（OK/TV/LOL），
+            # 排除 DADSET / H / S / V 这类标识符和按键名
+            has_punct = bool(re.search(r"[*!?.…~]+\s*$", t))
+            return has_punct or 2 <= len(alpha) <= 3
+        return t[0].isupper() and t not in _RPYC_CODE_WORDS
+    # 词内带标点的口语（H...hello? / Wha—uh... / D... Deal! / I-I...）：至少两个字母段
+    if re.fullmatch(r"[^\W\d_]+(?:[.…,!?'\-—]+[^\W\d_]*)+", t):
+        segs = re.findall(r"[^\W\d_]+", t)
+        if len(segs) >= 2:
+            if segs[0] == "I":
+                return True
+            if segs[0][0].isupper() and segs[0] not in _RPYC_CODE_WORDS:
+                return True
+    return False
+
+
+def _rpyc_multiline_visible(t):
+    lines = [ln for ln in t.replace("\r", "").split("\n") if ln.strip()]
+    if not lines:
+        return False
+    for ln in lines:
+        if _RPYC_CODE_LINE.match(ln) or _RPYC_CODE_MARK.search(ln):
+            return False
+    return len(_rpyc_words(t)) >= 2
+
+
+def _rpyc_paren_visible(t):
+    """'(' 开头：只接受选项前缀 "(As Dylan) ..." / 内心独白 "(It's not safe ...)"，排除元组/表达式。"""
+    body = t[1:].strip()
+    if not body or body[0] in "([{\"'0123456789.-+":
+        return False
+    clean = _RPYC_TAG_STRIP.sub(" ", t)
+    if _rpyc_forbidden(clean, digits_ok=True):
+        return False
+    if re.search(r"\b(?:gui|persistent|renpy|config|store|style)\b", clean):
+        return False
+    return len(_rpyc_words(clean)) >= 2
+
+
+def _rpyc_bracket_visible(t):
+    """'[' 开头：占位符开头的对白（"[Mom()]! What the..."）；排除列表字面量。"""
+    if re.match(r"^\[\s*[\"'\d\[]", t):
+        return False                     # ["a", "b"] / [1, 2] / [[...]] 列表字面量
+    clean = _RPYC_TAG_STRIP.sub(" ", t)
+    if _rpyc_forbidden(clean, digits_ok=True):
+        return False
+    if len(_rpyc_words(clean)) >= 2:
+        return True
+    if bool(re.match(r"^\[[A-Za-z_]\w*(?:\([^\[\]\"]*\))?\].\S", t)) and bool(re.search(r"[^\W\d_]{2,}", t)):
+        return True
+    return False
+
+
+def _rpyc_brace_visible(t):
+    """'{' 开头：只接受 Ren'Py 文本标签（{i} / {size=-6} / {color=...} / {#NC} / {/i}），排除字典字面量。"""
+    if re.match(r"^\{\s*[\"'\d]", t) or re.match(r"^\{\s*\w+\s*:", t):
+        return False
+    if not re.match(r"^\{(?:/|#|[a-z]+(?:=|}))", t):
+        return False
+    clean = _RPYC_TAG_STRIP.sub(" ", t)
+    if _RPYC_CODE_MARK.search(clean):
+        return False
+    return len(_rpyc_words(clean)) >= 1
+
+
+def _rpyc_quoted_visible(t):
+    """'"' / "'" 开头：引号开头的对白或带引号的选项名；排除代码字面量。"""
+    q = t[0]
+    body = t
+    if len(t) >= 2 and t[-1] == q:
+        body = t[1:-1]
+    elif q == '"':
+        body = t[1:]
+    if not body.strip():
+        return False
+    if _RPYC_CODE_MARK.search(body):
+        return False
+    # 引号没在末尾闭合、且引号后紧跟 in/and/or/not 的，是 Python 成员判断（"all" in tmp["men"]），不是对白
+    if re.search(r'"\s+(?:in|not\s+in|and|or)\b', body):
+        return False
+    if " " not in body:
+        if any(ch in body for ch in "_[]{}!()"):
+            return False
+        return _rpyc_token_visible(body.strip())
+    clean = _RPYC_TAG_STRIP.sub(" ", body)
+    if _rpyc_forbidden(clean, digits_ok=True):
+        return False
+    return len(_rpyc_words(clean)) >= 2
+
+
+def _rpyc_visible_text(s):
+    """判断 rpyc 里的一个字符串常量是否可能是玩家可见文本（对白/选项/界面文案）。"""
+    if not isinstance(s, str):
+        return False
+    if len(s) < 2 or len(s) > 1500:
+        return False
+    t = s.strip()
+    if not t:
+        return False
+    low = t.lower()
+    if "://" in low or any(ext in low for ext in _RPYC_EXTS):
+        return False
+    if not _readable_text(s):
+        return False
+    if t[0] == "{" and re.match(r"^\{\s*[\"']", t):
+        return False                     # 多行字典字面量
+    if "\n" in t or "\r" in t:
+        return _rpyc_multiline_visible(t)
+    if _RPYC_STMT.match(t):
+        return False
+    # Character(_("Dylan"), ...) / DynamicCharacter(...) 这类角色定义表达式本身不是可见文本；
+    # 角色名由 _rpyc_character_names 单独收集，整行表达式提取出来只会变成 "角色(...)" 之类的垃圾条目
+    if re.match(r"^(?:Character|DynamicCharacter|ADVCharacter|NVLCharacter)\s*_?\s*\(", t):
+        return False
+    if _RPYC_CODE_MARK.search(t):
+        return False
+    if _RPYC_CODE_CALL.match(t) or _RPYC_ASSIGN.match(t):
+        return False
+    if re.match(r"^(?:not|and|or)\b", t):
+        return False
+    if re.search(r"\b(?:is|is not)\s+(?:True|False|None)\b", t):
+        return False
+    if _RPYC_NUMBER.match(t):
+        return False
+    c = t[0]
+    if c == "(":
+        return _rpyc_paren_visible(t)
+    if c == "[":
+        return _rpyc_bracket_visible(t)
+    if c == "{":
+        return _rpyc_brace_visible(t)
+    if c in "\"'":
+        return _rpyc_quoted_visible(t)
+    if " " not in t and "\t" not in t:
+        return _rpyc_token_visible(t)
+    if _RPYC_CJK.search(t):
+        return True
+    n = len(_rpyc_words(t))
+    if n >= 2:
+        return True
+    # 只有一个多字母词 + 句末标点也算对白（如 "Your [father()]..." 去掉占位符后只剩一个词）
+    return n >= 1 and bool(re.search(r"[.?!…。！？]", t))
+
+
+def _rpyc_character_names(path):
+    """从编译脚本里收集 Character(_("Name")|"Name", ...) 定义的角色名，供「不翻译角色名」识别。"""
+    names = set()
+    pat = re.compile(r"""\bCharacter\s*\(\s*(?:_\(\s*)?(["'])((?:\\.|(?!\1)[^\\\n]){1,80})\1""")
+    for file in _rpyc_files(path):
+        for chunk in _rpyc_unicode_strings(file):
+            if "Character" not in chunk:
+                continue
+            for m in pat.finditer(chunk):
+                names.add(m.group(2).replace('\\"', '"').replace("\\'", "'"))
+    return names
+
+
+# 游戏源码里作者用 _("...") / _('...') 明确标记为可翻译的字符串。
+# 编译进 .rpyc 后它们可能整段就是 `_("Start")`，也可能嵌在更大的表达式里
+# （如 Scene(..., name=_("Sauna with Ellie")) / FileTime(format=_("...")) / ModPref(_("Interface"), ...)），
+# 必须从任意 rpyc 字符串块里把所有 _("...") 字面量抠出来，否则主菜单、设置、画廊等界面会残留英文。
+_RPYC_MARKED = re.compile(
+    r'(?<![\w])_\(\s*(["\'])((?:\\.|(?!\1)[^\\])*?)\1\s*\)', re.S)
+
+
+def _rpyc_marked_ok(text):
+    """作者用 _() 显式标记的字符串：基本都保留，只跳过空串、路径、不可读/超长内容。"""
+    if not text:
+        return False
+    t = text.strip()
+    if not t or len(t) > 1500:
+        return False
+    low = t.lower()
+    if "://" in low or any(ext in low for ext in _RPYC_EXTS):
+        return False
+    if not _readable_text(text):
+        return False
+    return bool(re.search(r"[^\W\d_]", t))
 
 
 def extract_rpyc(path):
     """
-    从 .rpyc 编译脚本静态提取对白 —— 解决「只有编译态脚本、无明文」且
+    从 .rpyc 编译脚本静态提取对白/选项/界面文本 —— 解决「只有编译态脚本、无明文」且
     「不想把游戏过一遍」的场景。返回与 extract() 相同的 item 结构。
     """
     result = []
     seen = set()
+    names = _rpyc_character_names(path)
+
+    def add(text, rel):
+        if not text:
+            return
+        sig = text if "{#" not in text else ("tag", rel, text)
+        if sig in seen:
+            return
+        seen.add(sig)
+        kind = "character" if text in names else "say"
+        result.append({
+            "file": rel, "line": 0, "text": text, "kind": kind,
+            "kind_label": KIND_LABEL.get(kind, kind), "needs_wrap": False,
+            "source": "rpyc", "key": "rpyc:%s" % rel
+        })
+
     for file in _rpyc_files(path):
         if os.path.exists(file[:-1]):
             continue  # 有同名明文 .rpy，已被 extract() 按行精确扫描，不再从编译态重复推断
         rel = os.path.relpath(file, path)
-        for text in _rpyc_unicode_strings(file):
-            text = text.replace('\\"', '"').replace("\\'", "'")
-            if not _valid_text(text) or not _readable_text(text):
+        for raw in _rpyc_unicode_strings(file):
+            marked = list(_RPYC_MARKED.finditer(raw))
+            if marked:
+                # 块里带有 _("...")：它是 PyExpr/代码源码，只取标记过的字面量（其余是代码）
+                for m in marked:
+                    txt = _unescape_literal(m.group(2))
+                    if _rpyc_marked_ok(txt):
+                        add(txt, rel)
                 continue
-            # 用更严格的规则过滤代码字符串 / Python 源码块
-            stripped = text.strip()
-            if "\n" in text or "\r" in text:
-                continue  # 对白里的换行是转义的 \n 两个字符，真实换行只出现在代码块中
-            if _RPYC_CODE_STARTS.match(stripped) or _RPYC_CODE_MARK.search(stripped):
-                continue
-            if _RPYC_CODE_CALL.match(stripped) or _RPYC_ASSIGN.match(stripped):
-                continue
-            # 源码表达式/字面量（如 ("Video Mode:")、["keymap"]、"0.4.2"、not main_menu）
-            if stripped[0] in '(["\'{':
-                continue
-            if re.match(r'^(?:not|and|or)\b', stripped):
-                continue
-            if re.search(r'\b(?:is|is not)\s+(?:True|False|None)\b', stripped):
-                continue
-            if _RPYC_LABEL.match(stripped) or _RPYC_NUMBER.match(stripped):
-                continue
-            if ' ' not in stripped and re.match(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+', stripped):
-                continue  # BattleScene.BackgroundImage 之类的属性链
-            # 对话通常含空格/标点/变量占位符；单个孤词多为标识符，跳过
-            if " " not in text and "[" not in text and not re.search(r"[,.:!?…]", text):
-                continue
-            sig = text if "{#" not in text else ("tag", rel, text)
-            if sig in seen:
-                continue
-            seen.add(sig)
-            result.append({
-                "file": rel, "line": 0, "text": text, "kind": "say",
-                "kind_label": "对白(编译脚本)", "needs_wrap": False,
-                "source": "rpyc", "key": "rpyc:%s" % rel
-            })
+            text = raw.replace('\\"', '"').replace("\\'", "'")
+            if _rpyc_visible_text(text):
+                add(text, rel)
     return result
 
 
@@ -469,6 +727,98 @@ def _concat_literal_matches(s, is_vstat=False, require_concat=False):
     return out
 
 
+# ---- Python 数据字典/列表里的可见文案（手机/人物面板/Milfgram/自定义 UI 等）----
+# 这类游戏把面板文本写在 init python 的 dict/list 或消息函数参数里，既不是对白也不是 _()，
+# 原先整批漏提。它们最终由 screen 的 `text ...` 或 Text()/substitute 显示，
+# 写进 strings.rpy 即可在运行时翻译，无需改写原脚本（也避免 init 阶段 __() 取不到语言）。
+_DATA_KV = re.compile(
+    r'^\s*(?:\$\s*)?(["\'])([a-zA-Z_][\w-]*)\1\s*:\s*(["\'])'
+    r'((?:\\.|(?!\3)[^\\\n]){1,1000})\3')
+# 支持 `func(...)`（init python 块）与 `$ func(...)`（label 内的单行 Python 语句，
+# 典型如 $ send_phone_message("Amanda", "聊天内容...", "amanda_dm", do_pause=False)）
+_DATA_FUNC_HEAD = re.compile(r'^\s*(?:\$\s*)?(?:[A-Za-z_][\w.]*\.)?(\w+)\s*\(')
+_DATA_FUNC_WORDS = re.compile(
+    r'(?:message|chat|sms|comment|post|notice|toast|dialogue|caption)', re.I)
+_DATA_SKIP_KEYS = frozenset("""
+id key name handle account icon avatar image images background color colour
+condition lust love sus friendship respect rivalry status_type age
+chapter likes followers following orientation show_by_default
+phone_theme auto_scroll sort_channels_by_latest show_sender_in_preview
+do_pause pause_time pause_length play_sound_send play_sound_receive
+no_sound_current_chat preview_max_length default_icon
+""".split())
+_DATA_SKIP_SUFFIX = re.compile(
+    r'_(?:color|colour|image|icon|font|size|path|background|file|type|theme|length|time|speed)(?:$|_)')
+_DATA_KEY_POSITIVE = re.compile(
+    r'(?:^|_)(?:text|title|label|message|preview|caption|bio|desc|description|'
+    r'summary|hint|comment|note|info|content|body|continuation|job|prefix|'
+    r'added|joined|left)(?:$|_)', re.I)
+_DATA_TEXT_KEYS = frozenset("""
+text job bio caption description desc summary title message preview
+label hint comment continuation content body subtitle notice notification
+synopsis about quote tip tooltip alt summary_alt
+""".split())
+
+
+def _data_value_ok(raw, key=None):
+    """Python 数据字面量是否像“会被显示给玩家的文本”，用于剔除路径/颜色/变量名等。"""
+    text = _unescape_literal(raw)
+    if not _valid_text(text) or not _readable_text(text):
+        return False
+    low = text.lower()
+    if re.search(r'\.(?:png|jpg|jpeg|webp|gif|mp3|ogg|wav|mp4|webm|ttf|otf|ttc|rpy|rpyc|json)\b|://|[/\\]', low):
+        return False
+    if re.fullmatch(r'#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})', low):
+        return False
+    # 单个标识符/变量名/属性链/账号 handle，不是界面文案；
+    # 注意不要把 "Exactly." 这类带句末标点的短句误判成标识符。
+    if re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', text):
+        return False
+    k = (key or "").lower()
+    if k in _DATA_SKIP_KEYS or _DATA_SKIP_SUFFIX.search(k):
+        return False
+    if k in _DATA_TEXT_KEYS or _DATA_KEY_POSITIVE.search(k):
+        return True
+    return len(_rpyc_words(text)) >= 2 or bool(re.search(r'[.!?,…。！？]', text))
+
+
+def _collect_data_items(code):
+    """从 Python 数据字典/列表及消息函数调用里收集可见文本字面量 [(quote, raw), ...]。"""
+    stripped = code.strip()
+    if not stripped or stripped.startswith(("#", "def ", "class ", "import ", "from ",
+                                           "return ", "raise ", "assert ")):
+        return []
+    if re.match(r'^(?:renpy\.log|print|log)\s*\(', stripped):
+        return []
+    kv = _DATA_KV.match(code)
+    if kv:
+        return [(kv.group(3), kv.group(4))] if _data_value_ok(kv.group(4), kv.group(2)) else []
+    head = _DATA_FUNC_HEAD.match(code)
+    if head and _DATA_FUNC_WORDS.search(head.group(1)):
+        span = _call_args_span(code, head.end() - 1)
+        args = _split_top_level_args(span) if span else None
+        if args is not None:
+            # 只取位置参数：关键字参数常是 summary_alt="xxx Photo" 这类不显示的辅助文本，
+            # 也可能是控制参数，一律跳过以免产生噪声。
+            out = []
+            for arg in args:
+                a = arg.strip()
+                if re.match(r'^[A-Za-z_]\w*\s*=', a):
+                    continue
+                sm = _STR_LITERAL.fullmatch(a)
+                if sm and _data_value_ok(sm.group(2)):
+                    out.append((sm.group(1), sm.group(2)))
+            return out
+        return [(sm.group(1), sm.group(2)) for sm in _STR_LITERAL.finditer(code)
+                if _data_value_ok(sm.group(2))]
+    # 列表里的 ("账号", "评论正文") / ["可见文本", ...]（含 `$ x = [...]`）
+    body = re.sub(r'^\$\s*', '', stripped)
+    if body.startswith(("(", "[")):
+        return [(sm.group(1), sm.group(2)) for sm in _STR_LITERAL.finditer(body)
+                if _data_value_ok(sm.group(2))]
+    return []
+
+
 def extract(path, include_rpyc=False):
     """
     抽取 Ren'Py 中可翻译的文本：对白 / _() / 菜单 / 界面文本 / 角色名 /
@@ -478,6 +828,10 @@ def extract(path, include_rpyc=False):
     result = []
     seen_in_file = set()  # 全局按原文去重：strings 块的 old 必须全局唯一
     files = _rpy_files(path)
+    # 有的游戏只发布了编译后的 .rpyc、没有任何明文 .rpy：此时自动改走 .rpyc 提取，
+    # 否则扫描结果为空（之前玩家需要手动勾选「同时扫描 .rpyc」）。
+    if not files and _rpyc_files(path):
+        include_rpyc = True
 
     # 预扫描所有角色名（含已包裹的 Character(_("Name"))）。
     # 这样即使某条 _("Name") 出现在 define 之前，也能正确归为“角色名”。
@@ -606,6 +960,13 @@ def extract(path, include_rpyc=False):
                     pm = _PREFIX.match(code)
                     if not (pm and pm.group(1) in RENPY_KEYWORDS):
                         picked.append((m.group(2), "say", False))
+
+            # Python 数据字典/列表/消息函数里的面板文案（手机、人物简介、帖子评论等）。
+            # 这类文本由 screen 直接显示或经 substitute 翻译，写进 strings.rpy 即生效，
+            # 不需要改写源脚本（needs_wrap=False）。跳过 tl/ 下的翻译补丁文件。
+            if not picked and (os.path.sep + "tl" + os.path.sep) not in file:
+                for _q, raw in _collect_data_items(code):
+                    picked.append((raw, "data_field", False))
 
             for text, kind, needs_wrap in picked:
                 # 按 Python/Ren'Py 转义规则还原成真实文本（\" -> "、\n -> 换行 等）：
@@ -1048,10 +1409,30 @@ def normalize_toggle_key(key):
     return raw or "K_F8"
 
 
-def _build_lang_rpy(lang, lang_toggle, toggle_key):
+def _detect_original_language(path):
+    """读取游戏自带的默认语言（如韩文原版游戏附带的 `define config.language = "english"`）。
+
+    这类游戏没有设置界面的语言选项，F8 切回 None 会露出韩文原文；
+    切回这里检测到的语言才能回到玩家最初看到的英文界面。
+    """
+    for file in _rpy_files(path):
+        try:
+            with open(file, "r", encoding="utf-8-sig", errors="replace") as f:
+                raw = f.read()
+        except Exception:
+            continue
+        m = re.search(r'^\s*(?:define\s+)?config\.language\s*=\s*(["\'])([A-Za-z0-9_-]+)\1',
+                      raw, re.M)
+        if m:
+            return m.group(2)
+    return None
+
+
+def _build_lang_rpy(lang, lang_toggle, toggle_key, original_lang=None):
     """生成游戏内语言文件。lang_toggle 开启时附带一键切换快捷键与记忆逻辑。"""
     header = ("# Generated by MToolLocal. Delete this file to restore the original language.\n"
               "# 若要彻底还原：删除本文件、game/tl/%s 目录，以及 fonts/mtool_cjk.* 字体。\n" % lang)
+    orig = repr(original_lang) if original_lang and original_lang != lang else "None"
     if not lang_toggle:
         return header + (
             "init 200 python:\n"
@@ -1061,6 +1442,7 @@ def _build_lang_rpy(lang, lang_toggle, toggle_key):
     return header + (
         "init python:\n"
         '    _MTOOL_LANG = "%s"\n' % lang +
+        '    _MTOOL_ORIG_LANG = %s\n' % orig +
         '    _MTOOL_TOGGLE_KEY = "%s"\n\n' % key +
         "    def mtool_toggle_language():\n"
         "        # 用 persistent 标记作为唯一状态源，避免依赖 config.language 的读取时机\n"
@@ -1070,13 +1452,13 @@ def _build_lang_rpy(lang, lang_toggle, toggle_key):
         '            renpy.notify("中文补丁")\n'
         "        else:\n"
         '            persistent.mtool_lang_original = True\n'
-        "            renpy.change_language(None)\n"
+        "            renpy.change_language(_MTOOL_ORIG_LANG)\n"
         '            renpy.notify("原语言")\n\n'
         '    config.keymap["mtool_toggle_lang"] = [_MTOOL_TOGGLE_KEY]\n\n'
         "init 200 python:\n"
         "    # 尊重玩家上次按快捷键做出的选择，重启后依然保持\n"
         '    if getattr(persistent, "mtool_lang_original", False):\n'
-        "        config.language = None\n"
+        "        config.language = _MTOOL_ORIG_LANG\n"
         "    else:\n"
         "        config.language = _MTOOL_LANG\n\n"
         "# 常驻覆盖层：捕获快捷键，不影响任何界面\n"
@@ -1088,9 +1470,60 @@ def _build_lang_rpy(lang, lang_toggle, toggle_key):
     )
 
 
+def _normalize_color(value, default="#000000"):
+    """把描边颜色规范成 Ren'Py 可接受的 #rgb / #rrggbb / #rrggbbaa 写法。
+
+    配置里只用两档：dark=深色（黑描边）/ light=浅色（白描边），也接受中文“深色/浅色”；
+    旧配置或 API 直接传十六进制色值时照常兼容。
+    """
+    s = str(value or "").strip()
+    low = s.lower()
+    if low in ("dark", "black", "深色", "黑色", "黑", "黑边", "深"):
+        return "#000000"
+    if low in ("light", "white", "浅色", "白色", "白", "白边", "浅"):
+        return "#ffffff"
+    if not s:
+        return default
+    if not s.startswith("#"):
+        s = "#" + s
+    if re.fullmatch(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})", s):
+        return s
+    return default
+
+
+def _game_uses_text_outline(path):
+    """游戏脚本（明文或编译态）里是否出现 text_outline 字段。
+
+    有的游戏在 screen 里用 `outlines = [(persistent.text_outline, "#000")]` 直接指定描边
+    （显式属性会覆盖样式），这种情况只能通过提升 persistent.text_outline 生效。
+    只在游戏确实用到该字段时才注入对应代码，避免给其他游戏凭空塞 persistent 字段。
+    """
+    game_dir = os.path.join(path, "game")
+    if not os.path.isdir(game_dir):
+        game_dir = path
+    for file in glob.glob(os.path.join(game_dir, "**", "*"), recursive=True):
+        if not file.lower().endswith((".rpy", ".rpyc", ".rpym", ".rpymc")):
+            continue
+        if (os.path.sep + "tl" + os.path.sep) in file:
+            continue
+        try:
+            with open(file, "rb") as f:
+                data = f.read()
+            if b"text_outline" in data:
+                return True
+            # 编译态 .rpyc 的 pickle 数据是 zlib 压缩的，需先解压再查
+            if file.lower().endswith((".rpyc", ".rpymc")):
+                raw = _find_zlib_stream(data)
+                if raw and b"text_outline" in raw:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def _build_fonts_lines(path, lang, rel_font, font_size, font_size_offset,
-                       choice_font_size):
-    """生成 fonts.rpy 内容：字体替换映射 + 中文字号。"""
+                       choice_font_size, outline_size=0, outline_color="#000000"):
+    """生成 fonts.rpy 内容：字体替换映射 + 中文字号 + 对话/选项文字描边。"""
     flines = [
         "# Generated by MToolLocal. Font override for the patched language.",
         "translate %s python:" % lang,
@@ -1153,11 +1586,52 @@ def _build_fonts_lines(path, lang, rel_font, font_size, font_size_offset,
             "    except Exception:",
             "        pass"
         ])
+    # 文字描边（对白 + 对话选择按钮）：解决背景和文字颜色接近、看不清的问题。
+    #  1) 多数游戏（默认模板）的 say_dialogue / choice_button_text 样式由 gui.text_properties
+    #     生成，设置 gui.dialogue_text_outlines / gui.choice_button_text_outlines 后，稍后应用的
+    #     延迟样式（gui.init 把 config.defer_styles 置 True）会读取到新值；
+    #  2) 再直接给常用文字样式设 outlines 兜底（老式 menu 等不走 gui 模板的样式）；
+    #  3) 有的游戏（如自定义对话框）在 screen 里写死 outlines = [(persistent.text_outline, ...)]，
+    #     显式属性会覆盖样式，所以若游戏脚本确实用到 text_outline，就把 persistent.text_outline
+    #     提升到至少设定值（默认 0 相当于无描边）。
+    # 全部包在 try/except 里：样式名不存在或版本不同也不会让游戏报错。
+    _outline_size = 0
+    try:
+        _outline_size = max(0, min(8, int(outline_size or 0)))
+    except Exception:
+        _outline_size = 0
+    if _outline_size:
+        _outline_color = _normalize_color(outline_color)
+        _ol = "[(%d, %r)]" % (_outline_size, _outline_color)
+        flines.extend([
+            "    try:",
+            "        gui.dialogue_text_outlines = %s" % _ol,
+            "        gui.choice_button_text_outlines = %s" % _ol,
+            "    except Exception:",
+            "        pass",
+        ])
+        for _style_name in ("say_dialogue", "say_thought", "choice_button_text",
+                            "menu_choice", "menu_choice_text"):
+            flines.extend([
+                "    try:",
+                "        getattr(style, %r).outlines = %s" % (_style_name, _ol),
+                "    except Exception:",
+                "        pass",
+            ])
+        if _game_uses_text_outline(path):
+            flines.extend([
+                "    try:",
+                "        if (getattr(persistent, \"text_outline\", 0) or 0) < %d:" % _outline_size,
+                "            persistent.text_outline = %d" % _outline_size,
+                "    except Exception:",
+                "        pass",
+            ])
     return flines
 
 
 def write_fonts_rpy(path, lang="schinese", font_path=None,
-                    font_size=28, font_size_offset=0, choice_font_size=28):
+                    font_size=28, font_size_offset=0, choice_font_size=28,
+                    outline_size=0, outline_color="#000000"):
     """只重建 game/tl/<lang>/fonts.rpy（分发字体 + 字体映射 + 字号），不触碰译文。
 
     单独抽出来是为了在工具升级字体识别逻辑后，能只刷新字体补丁而不重写
@@ -1177,7 +1651,22 @@ def write_fonts_rpy(path, lang="schinese", font_path=None,
     os.makedirs(fonts_dir, exist_ok=True)
     target_font = os.path.join(fonts_dir, font_name)
     if os.path.abspath(src_font) != os.path.abspath(target_font):
-        shutil.copy2(src_font, target_font)
+        same = (os.path.isfile(target_font)
+                and os.path.getsize(target_font) == os.path.getsize(src_font))
+        if same:
+            try:
+                with open(src_font, "rb") as f1, open(target_font, "rb") as f2:
+                    same = f1.read() == f2.read()
+            except OSError:
+                same = False
+        if not same:
+            try:
+                shutil.copy2(src_font, target_font)
+            except PermissionError:
+                # 游戏运行中会锁定已加载的字体；目标字体已存在时不阻断补丁写入，
+                # 关闭游戏后再写一次即可同步新字体。
+                if not os.path.isfile(target_font):
+                    raise
     rel_font = "fonts/" + font_name
     tl_dir = os.path.join(game_dir, "tl", lang)
     os.makedirs(tl_dir, exist_ok=True)
@@ -1185,7 +1674,8 @@ def write_fonts_rpy(path, lang="schinese", font_path=None,
     if os.path.exists(font_file):
         shutil.copy2(font_file, font_file + ".bak." + str(int(time.time())))
     lines = _build_fonts_lines(path, lang, rel_font, font_size,
-                               font_size_offset, choice_font_size)
+                               font_size_offset, choice_font_size,
+                               outline_size=outline_size, outline_color=outline_color)
     with open(font_file, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     rpyc = font_file + "c"
@@ -1494,13 +1984,19 @@ def apply_patch(path, items, lang="schinese", font_path=None,
                 font_size=28, font_size_offset=0, choice_font_size=28,
                 force_language=True, wrap_ui_strings=True,
                 lang_toggle=False, lang_toggle_key="F8",
-                translate_names=True):
+                translate_names=True, outline_size=0, outline_color="#000000",
+                original_lang=None):
     """写入 Ren'Py 译文补丁 + 语言切换 + 字体映射；可选自动包裹界面字符串。
     font_size 为中文字号绝对值（默认 28），覆盖正文/界面/按钮等文本；
     font_size_offset 在此基础上再做相对微调。
     choice_font_size 为对话选择框（菜单选项按钮）的独立字号。
+    outline_size 为对白/对话选择文字的描边粗细（0=关闭）；
+    outline_color 为描边颜色："dark"=深色（#000000）/ "light"=浅色（#ffffff），
+    也兼容直接传 #rgb/#rrggbb 十六进制色值。
+    部分游戏用 persistent.text_outline 控制的，会同步提升其值。
     角色名（gui.name_text_size）保持游戏原始默认字号，不写入、不随偏移改动。
-    lang_toggle 开启时，在语言文件里加入一键切换快捷键（游戏内使用，完全离线）。
+    lang_toggle 开启时，在语言文件里加入一键切换快捷键（游戏内使用，完全离线）；
+    切回的原语言默认自动检测 options.rpy 里的 config.language（没有则回退 None）。
     translate_names=False 时角色名保留 _() 包裹，但不写进 strings.rpy（显示原文）。"""
     if not os.path.isdir(path):
         raise ValueError("游戏目录不存在")
@@ -1603,7 +2099,9 @@ def apply_patch(path, items, lang="schinese", font_path=None,
         if os.path.exists(lang_file):
             shutil.copy2(lang_file, lang_file + ".bak." + str(int(time.time())))
         with open(lang_file, "w", encoding="utf-8") as f:
-            f.write(_build_lang_rpy(lang, lang_toggle, lang_toggle_key))
+            f.write(_build_lang_rpy(lang, lang_toggle, lang_toggle_key,
+                                    original_lang if original_lang is not None
+                                    else _detect_original_language(path)))
         written.append(lang_file)
         # 同上：语言切换脚本改写后删除陈旧编译态，避免 init 200 的逻辑不生效。
         lang_rpyc = lang_file + "c"
@@ -1624,7 +2122,8 @@ def apply_patch(path, items, lang="schinese", font_path=None,
     # 3) 字体：固定使用系统微软雅黑（默认），保留原扩展名
     font_file = write_fonts_rpy(path, lang, font_path=font_path,
                                 font_size=font_size, font_size_offset=font_size_offset,
-                                choice_font_size=choice_font_size)
+                                choice_font_size=choice_font_size,
+                                outline_size=outline_size, outline_color=outline_color)
     if font_file:
         written.append(font_file)
 

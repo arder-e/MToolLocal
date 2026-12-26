@@ -328,13 +328,12 @@ class Handler(BaseHTTPRequestHandler):
                 old = config.get().get("prompt_template", "")
                 cfg = config.update({"prompt_template": template})
                 if template != old:
-                    clear_all_caches()
-                    log("提示词已修改，全部游戏的译文缓存已清空", "warn")
+                    # 缓存永不自动删除：修改提示词只记日志，旧译文保留，由用户自行清空
+                    log("提示词已修改（缓存未自动清空，旧缓存仍会命中；如需重译请手动清空）")
                 return self.send_json({"ok": True, "template": cfg.get("prompt_template")})
             if path == "/api/prompt/reset":
                 cfg = config.update({"prompt_template": DEFAULT_PROMPT_TEMPLATE})
-                clear_all_caches()
-                log("提示词已恢复默认，全部游戏的译文缓存已清空", "warn")
+                log("提示词已恢复默认（缓存未自动清空，旧缓存仍会命中；如需重译请手动清空）")
                 return self.send_json({"ok": True, "template": cfg.get("prompt_template")})
             if path == "/api/renpy/translate/stop":
                 return self.send_json(translator.stop_batch(body.get("task_id")))
@@ -414,6 +413,10 @@ class Handler(BaseHTTPRequestHandler):
                                              cfg.get("font_size_offset", 0)),
                     choice_font_size=body.get("choice_font_size",
                                               cfg.get("choice_font_size", 28)),
+                    outline_size=body.get("outline_size",
+                                          cfg.get("outline_size", 2)),
+                    outline_color=body.get("outline_color",
+                                           cfg.get("outline_color", "dark")),
                     force_language=body.get("force_language",
                                             cfg.get("force_language", True)),
                     wrap_ui_strings=body.get("wrap_ui_strings",

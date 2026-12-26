@@ -55,6 +55,8 @@
       <label class="field-sm">对白字号（默认 28）<input id="fontSize" type="number" min="8" max="72" value="28"></label>
       <label class="field-sm">对话选择框字号<input id="choiceFontSize" type="number" min="8" max="72" value="28"></label>
       <label class="field-sm">字号偏移<input id="fontOffset" type="number" value="0"></label>
+      <label class="field-sm">文字描边（0=关闭）<input id="outlineSize" type="number" min="0" max="8" value="2"></label>
+      <label class="field-sm">描边颜色<select id="outlineColor"><option value="dark">深色（黑边）</option><option value="light">浅色（白边）</option></select></label>
       <label class="field-sm">切换快捷键<input id="langToggleKey" value="F8" placeholder="F8"></label>
     </div>
     <div class="check-row">
@@ -64,6 +66,7 @@
       <label class="check" title="关闭（默认）：角色名保留 Character(_(&quot;Name&quot;)) 包裹但不写译文，中文模式下仍显示原文；开启：角色名照常翻译"><input id="translateNames" type="checkbox"> 翻译角色名（默认不翻）</label>
     </div>
     <p class="hint">字号说明：「对白字号」作用于对白/界面/按钮等文本（可叠加偏移）；「对话选择框字号」单独控制对话选项按钮（gui.choice_button_text_size）；<b>角色名保留游戏原始默认字号，工具不改动</b>。</p>
+    <p class="hint">文字描边：给对白和对话选择文字加外描边（0=关闭，默认 2px），背景和文字颜色太接近时更易阅读；颜色只需选「深色（黑边）」或「浅色（白边）」。若游戏用 <code>persistent.text_outline</code> 控制描边，会同步提升到设定值。</p>
     <p class="hint">开启后，进游戏按 <code id="keyPreview">F8</code> 即可在「中文补丁」和「游戏原语言」间即时切换，重启后仍保持上次选择。写死在游戏文件里，离线可用；想卸载就删掉 game/mtool_local_lang.rpy。快捷键填写 F8、Space 这类写法即可，工具自动转成 Ren'Py 键名（K_F8 / K_SPACE）；注意避开已被游戏占用的键（Ren'Py 默认 F5 快速存档、F9 快速读档、F11 全屏）。</p>
     <p id="scanResult" class="hint"></p>
   </section>
@@ -122,7 +125,7 @@
 
   <section class="card">
     <h2>4 · 翻译提示词（可修改 / 保存）</h2>
-    <p class="hint">这是发给本地大模型的 system 提示词。可用占位符：<code>{{SRC_LABEL}}</code> 源语言、<code>{{TGT}}</code> 目标语言、<code>{{GLOSSARY}}</code> 术语表、<code>{{CONTEXT}}</code> 上下文。保存后立即生效，并会使旧译文缓存失效（提示词变了，译文也会重新生成）。</p>
+    <p class="hint">这是发给本地大模型的 system 提示词。可用占位符：<code>{{SRC_LABEL}}</code> 源语言、<code>{{TGT}}</code> 目标语言、<code>{{GLOSSARY}}</code> 术语表、<code>{{CONTEXT}}</code> 上下文。保存后立即生效；不会自动清空译文缓存（旧缓存仍会命中，如需重译请手动点「清空译文缓存」）。</p>
     <textarea id="promptBox" rows="12" spellcheck="false" style="width:100%;font:12px/1.5 Consolas,monospace"></textarea>
     <div class="row">
       <button id="savePrompt" class="primary">保存提示词</button>

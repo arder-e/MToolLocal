@@ -146,6 +146,8 @@ class Translator:
         task = self.batches.get(task_id)
         if not task:
             return
+        # 记录批量开始时的重试/兜底计数，结束日志里给出本批汇总
+        stats0 = dict(getattr(self.client, "stats", {}) or {})
         work = queue.Queue()
         for i, item in enumerate(task["items"]):
             work.put((i, item))
@@ -196,7 +198,8 @@ class Translator:
                     }
                     with self.batch_lock():
                         task["failed"] += 1
-                    self.log("批量翻译失败: %s" % exc, "error")
+                    self.log("批量翻译失败: %s · 原文: %s" % (
+                        exc, text[:40].replace("\n", " ")), "error")
                 finally:
                     with self.batch_lock():
                         task["done"] += 1
@@ -214,9 +217,16 @@ class Translator:
         with self.batch_lock():
             task["status"] = "stopped" if task["cancel"].is_set() else "finished"
             task["finished"] = time.time()
-        self.log("批量翻译%s: %d/%d 条 · task=%s" % (
+        stats1 = dict(getattr(self.client, "stats", {}) or {})
+        retry_ok = stats1.get("retry_ok", 0) - stats0.get("retry_ok", 0)
+        cleaned = stats1.get("cleaned_tags", 0) - stats0.get("cleaned_tags", 0)
+        seg = stats1.get("segment_fallback", 0) - stats0.get("segment_fallback", 0)
+        elapsed = max(0.0, task["finished"] - task["started"])
+        self.log("批量翻译%s: %d/%d 条（缓存命中 %d，重试后通过 %d，分段翻译兜底 %d，"
+                 "清洗多余标记 %d，失败 %d，用时 %.1fs）· task=%s" % (
             "已停止" if task["status"] == "stopped" else "完成",
-            task["done"], task["total"], task_id
+            task["done"], task["total"], task["cached"], retry_ok, seg, cleaned,
+            task["failed"], elapsed, task_id
         ))
 
     def batch_progress(self, task_id):

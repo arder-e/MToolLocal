@@ -89,6 +89,11 @@ class LMStudioClient:
     def __init__(self, cfg, log):
         self.cfg = cfg
         self.log = log
+        # 重试/兜底统计（批量结束日志汇总用）：重试后通过、多余标记清洗、分段翻译兜底
+        self.stats = {"retry_ok": 0, "cleaned_tags": 0, "segment_fallback": 0}
+
+    def _bump(self, name):
+        self.stats[name] = self.stats.get(name, 0) + 1
 
     def models(self):
         cfg = self.cfg.get()
@@ -211,19 +216,23 @@ class LMStudioClient:
             except Exception as exc:
                 last_error = exc
                 if attempt == 0:
-                    self.log("LM Studio 请求失败，重试一次: %s" % exc, "warn")
+                    self.log("LM Studio 请求失败（第 1/3 次尝试），准备重试: %s" % exc, "warn")
                 continue
 
             if not result:
                 last_bad = ""
                 extra_tag_bad = ""
                 last_error = RuntimeError("模型返回空译文")
+                self.log("模型返回空译文（第 %d/3 次尝试）%s: %s" % (
+                    attempt + 1, "，准备重试" if attempt < 2 else "，已无重试次数",
+                    text[:30].replace("\n", " ")), "warn")
                 continue
             if is_prompt_leak(text, result):
                 last_bad = result
                 extra_tag_bad = ""
-                self.log("模型把提示词/纠错指令当成译文返回，已丢弃并重试: %s"
-                         % text[:30].replace("\n", " "), "warn")
+                self.log("模型把提示词/纠错指令当成译文返回（第 %d/3 次尝试），已丢弃%s: %s"
+                         % (attempt + 1, "并重试" if attempt < 2 else "",
+                            text[:30].replace("\n", " ")), "warn")
                 last_error = RuntimeError("模型返回了提示词/纠错指令本身，已丢弃译文")
                 continue
             if tokens:
@@ -231,37 +240,53 @@ class LMStudioClient:
                 if final is None or tags_of(final) != tags_of(text):
                     last_bad = result
                     extra_tag_bad = ""
-                    self.log("译文占位标记不完整，重试: %s"
-                             % text[:30].replace("\n", " "), "warn")
+                    self.log("译文占位标记不完整（第 %d/3 次尝试），%s: %s"
+                             % (attempt + 1, "已丢弃并重试" if attempt < 2 else "已无重试次数，改用分段拼接尝试",
+                                text[:30].replace("\n", " ")), "warn")
                     last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
                     continue
+                if attempt > 0:
+                    self._bump("retry_ok")
+                    self.log("重试后占位标记已齐全（第 %d/3 次尝试通过）: %s"
+                             % (attempt + 1, text[:30].replace("\n", " ")))
                 return final
             if tags_of(result) != tags_of(text):
                 last_bad = result
                 extra_tag_bad = result
-                self.log("译文出现输入中没有的控制符，重试: %s"
-                         % text[:30].replace("\n", " "), "warn")
+                self.log("译文出现输入中没有的控制符（第 %d/3 次尝试），%s: %s"
+                         % (attempt + 1, "已丢弃并重试" if attempt < 2 else "已无重试次数",
+                            text[:30].replace("\n", " ")), "warn")
                 last_error = RuntimeError("模型输出破坏了控制符/变量占位符，已丢弃译文")
                 continue
+            if attempt > 0:
+                self._bump("retry_ok")
+                self.log("重试后译文校验通过（第 %d/3 次尝试）: %s"
+                         % (attempt + 1, text[:30].replace("\n", " ")))
             return result
         # 原文本身没有任何控制符，模型却硬塞进 [age] / {i} 之类不存在的标记：
         # 重试后仍如此则直接移除这些多出来的标记（原文无控制符，移除不会丢信息），避免整条失败。
         if not tokens and extra_tag_bad:
             cleaned = TOKEN.sub("", extra_tag_bad).strip()
             if cleaned and validate_translation(text, cleaned) and not is_prompt_leak(text, cleaned):
+                self._bump("cleaned_tags")
                 self.log("模型在译文中添加了输入里没有的控制符，已移除: %s"
                          % text[:40].replace("\n", " "), "warn")
                 return cleaned
         # 整句重试 3 次仍失败：把控制符/变量原样留在原位，只把中间的普通文本逐段送翻再拼回。
         # 典型场景：[Sigh] / [i] 等占位符被小模型删掉或翻译，整句校验永远不通过，对白一直不翻。
         if tags_of(text) and has_translatable_text(text):
+            self.log("整句重试 3 次仍未通过校验（%s），改用分段翻译: %s" % (
+                last_error, text[:40].replace("\n", " ")), "warn")
             try:
-                return self._translate_segments(
+                result = self._translate_segments(
                     text, lambda chunk: self.translate(chunk, cfg, context, cancel), cancel)
+                self._bump("segment_fallback")
+                return result
             except TranslationCancelled:
                 raise
             except Exception as exc:
-                self.log("分段翻译仍失败: %s" % exc, "warn")
+                self.log("分段翻译仍失败: %s · 原文: %s" % (
+                    exc, text[:40].replace("\n", " ")), "error")
         if isinstance(last_error, RuntimeError) and (
                 "已丢弃译文" in str(last_error) or "空译文" in str(last_error)):
             raise last_error
@@ -279,6 +304,8 @@ class LMStudioClient:
         if last < len(text):
             parts.append(("text", text[last:]))
         out = []
+        seg_total = 0
+        seg_done = 0
         try:
             for kind, piece in parts:
                 if kind == "token":
@@ -287,6 +314,7 @@ class LMStudioClient:
                 if not has_translatable_text(piece):
                     out.append(piece)
                     continue
+                seg_total += 1
                 if cancel is not None and cancel.is_set():
                     raise TranslationCancelled("已停止翻译")
                 # 保留片段首尾空白/换行，只翻中间正文
@@ -297,14 +325,17 @@ class LMStudioClient:
                 if not translated or is_prompt_leak(core, translated):
                     raise RuntimeError("分段译文无效，已丢弃")
                 out.append(lead + translated.strip() + trail)
+                seg_done += 1
         except Exception as exc:
             if "分段译文无效" in str(exc) or "有效" in str(exc):
-                self.log("分段翻译失败: %s" % text[:40].replace("\n", " "), "warn")
+                self.log("分段翻译失败（已译 %d/%d 段）: %s" % (
+                    seg_done, seg_total, text[:40].replace("\n", " ")), "warn")
             raise
         result = "".join(out)
         if not validate_translation(text, result):
             raise RuntimeError("分段拼回的译文仍破坏控制符/变量占位符，已丢弃")
-        self.log("整句校验失败，已用分段翻译完成: %s" % text[:40].replace("\n", " "), "warn")
+        self.log("整句校验失败，已用分段翻译完成（%d 段全部译出并拼回）: %s"
+                 % (seg_total, text[:40].replace("\n", " ")), "warn")
         return result
 
     def _translate_free(self, text, cfg, provider, cancel=None):
