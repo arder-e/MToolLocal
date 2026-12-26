@@ -200,6 +200,34 @@ build_exe.bat
 - **网络与隐私**：默认 LM Studio 请求只发往你配置的端点（默认本机 `127.0.0.1`）；选择谷歌/微软免费接口时，游戏文本会被发送到对应谷歌/微软服务器，请自行评估隐私、合规与网络条件。Unity 桥接只监听 `127.0.0.1:8766`。
 - 请仅将本工具用于你有权翻译和修改的游戏；译文与游戏原作版权归各自权利人所有。
 
+## 版本记录
+
+| 版本 | 日期 | 摘要 |
+|---|---|---|
+| [v1.0.9](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.9) | 2026-12-26 | 描边 / 术语表 / 数据面板提取 |
+| [v1.0.8](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.8) | 2026-12-19 | 拖放版 · 扫描卡死修复 |
+| [v1.0.7](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.7) | 2026-12-19 | 拖放版 |
+| [v1.0.6](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.6) | 2026-12-19 | 详见 Release 说明 |
+| [v1.0.5](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.5) | 2026-12-19 | 详见 Release 说明 |
+| [v1.0.4](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.4) | 2026-12-19 | 详见 Release 说明 |
+| [v1.0.3](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.3) | 2026-12-19 | 详见 Release 说明 |
+| [v1.0.2](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.2) | 2026-12-19 | 详见 Release 说明 |
+| [v1.0.1](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.1) | 2026-12-19 | 修复译文编辑与中文字体替换 |
+| [v1.0.0](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.0) | 2026-12-18 | 详见 Release 说明 |
+
+### v1.0.9 · 拖放版（描边 / 术语表 / 数据面板提取）
+
+- **对话与选项描边**：粗细 0~8 可调，颜色改为「深色 / 浅色」两个选项（无需手填色号）；游戏本身写死描边色时，会尝试用 `persistent.text_outline` 提升优先级。
+- **默认术语表**：内置 81 条 Ren'Py 常见 UI / 机制 / 成人向 / 星期缩写术语，可在设置中修改；已安装配置中的用户自定义条目会保留（现有配置共 82 条）。
+- **手机 / 人物面板文本提取**：`_DATA_FUNC_HEAD` 支持 `$ func(...)` 行首调用，`_DATA_FUNC_WORDS` 覆盖 `message|chat|sms|comment|post|notice|toast|dialogue|caption`，只取位置参数避开 `summary_alt=` 等不显示的辅助文本，`_data_value_ok()` 放行 `Exactly.` 这类短句；通用规则，不针对特定游戏硬编码。
+- **F8 切回实际原语言**：自动识别 `config.language`，韩文原作英译版可切回英文而非 `None`。
+- **翻译日志增强**：占位重试、分段兜底、缓存命中与用时汇总。
+- **缓存策略**：保留每个游戏的缓存文件，不自动清理。
+
+下载：`MToolLocal-DnD.exe`（单文件，双击运行，无需 Python），13,821,648 字节，SHA-256 `0997aa793d57a8b84bdb60b699aadac12fabdca4d8c85f1744a943e389e76fab`。
+
+已知限制：Unity 插件仅为源码（需自行用 BepInEx + .NET 编译），**完全未测试**；若手机文本走运行时字符串拼接，或消息函数名不含上述关键词，仍需扩展规则；部分游戏在 `screens.rpyc` 中写死对白描边色，此时「浅色」只对选项生效、对白仍沿用游戏自带描边色。
+
 ## 许可
 
 [MIT License](LICENSE) · 本项目为 AI 生成产物，按「现状」提供，不附带任何明示或暗示的担保。
