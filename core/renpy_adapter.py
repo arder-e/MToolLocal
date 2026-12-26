@@ -1040,6 +1040,12 @@ _WRAP_VSTAT = re.compile(
 # 在 % 格式化前对两个变量分别包 _()，让它们各自走翻译查找。
 _MENU_DISPLAY_FMT = re.compile(
     r'(%\s*\(\s*)(?<!_\()i\.caption(\s*,\s*)(?<!_\()i\.kwargs\s*\[\s*["\x27]wt["\x27]\s*\](\s*\))')
+# 部分游戏用 `for _ in range(...)` 当丢弃循环变量。Ren'Py 的 screen 复用同一个
+# scope，这会把翻译函数 `_` 覆写成整数；一旦本工具把界面文案包成 `_("...")`，
+# 下一次 screen 刷新就会报 TypeError: 'int' object is not callable。
+# 因此包裹界面文本时，把这种未使用的占位循环变量改名为安全名字。
+_FOR_DISCARD_UNDERSCORE = re.compile(r'^(\s*)for\s+_\s+in\s+')
+_LOOP_VAR_USE = re.compile(r'(?<![\w.])_(?![\w(])')
 
 
 def _wrap_ui_strings(path, items):
@@ -1057,6 +1063,7 @@ def _wrap_ui_strings(path, items):
     - 自定义 choice screen 的动态拼接：% (i.caption, i.kwargs["wt"]) 里的两个变量各自包 _()
       （这类修复不依赖 texts 集合，因为它们是变量引用而非字面量）。
     对白、菜单标题（裸字符串字面量）、逻辑比较字符串、图片/音频路径、字典键等绝不包裹。
+    同时修复会污染翻译函数 `_` 的 `for _ in ...` 占位循环变量（见 _FOR_DISCARD_UNDERSCORE）。
     """
     texts = set()
     for item in items:
@@ -1068,6 +1075,22 @@ def _wrap_ui_strings(path, items):
 
     changed_files = []
     changed_count = 0
+    loop_fixes = 0
+
+    def _loop_body_uses_underscore(idx, base_indent):
+        """循环体内是否把 `_` 当普通变量引用（而非翻译函数调用 _(...)）。"""
+        for j in range(idx + 1, len(lines)):
+            nxt = lines[j]
+            if not nxt.strip() or nxt.strip().startswith("#"):
+                continue
+            indent = len(nxt) - len(nxt.lstrip())
+            if indent <= base_indent:
+                break
+            code_j, _ = _split_comment(nxt.rstrip("\r\n"))
+            code_j = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', code_j)
+            if _LOOP_VAR_USE.search(code_j):
+                return True
+        return False
 
     def _sub_wrap(pattern, s, is_char=False, post_grp=None, fn="_"):
         def repl(m):
@@ -1217,6 +1240,11 @@ def _wrap_ui_strings(path, items):
             if not code.strip():
                 continue
             new_code = code
+            m_for = _FOR_DISCARD_UNDERSCORE.match(code)
+            if m_for and not _loop_body_uses_underscore(i, len(m_for.group(1))):
+                new_code = _FOR_DISCARD_UNDERSCORE.sub(r'\1for _mtool_loop in ', code)
+                changed_count += 1
+                loop_fixes += 1
             if MENU_LINE.match(new_code):
                 # 菜单标题保持裸字符串；只包裹 wt 参数里的提示文本
                 new_code = _sub_wrap(_WRAP_WT, new_code)
@@ -1260,7 +1288,7 @@ def _wrap_ui_strings(path, items):
                     os.remove(stale)
                 except Exception:
                     pass
-    return {"files": changed_files, "count": changed_count}
+    return {"files": changed_files, "count": changed_count, "loop_fixes": loop_fixes}
 
 
 def tags_of(text):

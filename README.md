@@ -204,6 +204,7 @@ build_exe.bat
 
 | 版本 | 日期 | 摘要 |
 |---|---|---|
+| [v1.0.10](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.10) | 2026-12-26 | 修复 `for _ in` 与 `_()` 命名冲突导致的界面崩溃 |
 | [v1.0.9](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.9) | 2026-12-26 | 描边 / 术语表 / 数据面板提取 |
 | [v1.0.8](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.8) | 2026-12-19 | 拖放版 · 扫描卡死修复 |
 | [v1.0.7](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.7) | 2026-12-19 | 拖放版 |
@@ -214,6 +215,13 @@ build_exe.bat
 | [v1.0.2](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.2) | 2026-12-19 | 详见 Release 说明 |
 | [v1.0.1](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.1) | 2026-12-19 | 修复译文编辑与中文字体替换 |
 | [v1.0.0](https://github.com/arder-e/MToolLocal/releases/tag/v1.0.0) | 2026-12-18 | 详见 Release 说明 |
+
+### v1.0.10 · 拖放版（`_` 命名冲突防护）
+
+- **修复界面崩溃**：部分 Ren'Py 游戏在 screen 里用 `for _ in range(...)` 当丢弃循环变量，会覆写 Ren'Py 的翻译函数 `_`（screen 复用同一 scope）。一旦工具把界面文案包成 `_("...")`，下次界面刷新就会报 `TypeError: 'int' object is not callable`。现在自动包裹界面文本时，会检测并把循环体内未使用 `_` 的占位循环变量改名为 `for _mtool_loop in ...`，写前备份原 `.rpy` 并使同名 `.rpyc` 失效；不改动参与逻辑的变量。
+- 已在 Milfheim 0.7 part01 实测：回放 / MEMORY COLLECTION 界面反复切换章节不再崩溃，中文显示正常。
+
+下载：`MToolLocal-DnD.exe`（单文件，双击运行，无需 Python），13,822,980 字节，SHA-256 `7a7a5f79995934d8ddefa68034cd58a66e820c095aa04b3f82b46b3f7d652452`。
 
 ### v1.0.9 · 拖放版（描边 / 术语表 / 数据面板提取）
 
